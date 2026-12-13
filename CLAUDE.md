@@ -110,7 +110,7 @@ bp |>
 
 **Always use jdawangHelpers functions** for building permit processing, transit calculations, themes, and map layers. Do not copy code patterns from posts that predate jdawangHelpers — those implement manually what the package now handles. When in doubt, check the package source before writing new data processing code. Use `blog/2026/mli-select-edmonton/` as the canonical reference for jdawangHelpers usage. Use `blog/2026/zbr-two-year-review/` as the reference for writing style and tone.
 
-In the first R chunk, along with imports, always load the following options like the following. These set important API keys and cache paths for the cancensus and jdawangHelpers packages:
+In the first R chunk, along with imports, always load the following options like the following. These set important API keys and cache paths for the cancensus and jdawangHelpers packages (all env vars come from `~/.Renviron`):
 
 ```r
 options(
@@ -120,6 +120,8 @@ options(
   nextzen_API_key = Sys.getenv("NEXTZEN_API_KEY")
 )
 ```
+
+Posts using the `cmhc` package pass the `CMHC_CACHE_PATH` env var explicitly, e.g. `get_cmhc_geography(level = "ZONE", base_directory = path.expand(Sys.getenv("CMHC_CACHE_PATH")))`.
 
 ### Key exports
 
