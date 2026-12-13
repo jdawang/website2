@@ -28,9 +28,8 @@ options(
   nextzen_API_key = Sys.getenv("NEXTZEN_API_KEY")
 )
 
-cma_uid <- "48835"
 city_uid <- "4811061"
-city_label <- "City of Edmonton"
+permit_end <- as.Date("2026-12-05")
 survey_end <- 2026
 first_year <- 2023
 infill_types <- c(
@@ -41,7 +40,9 @@ infill_types <- c(
   "9+ Row House"
 )
 
-caption_cmhc <- "Jacob Dawang. Adapted from CMHC Rental Market Survey, October 2026"
+caption_cmhc <- str_glue(
+  "Jacob Dawang. Adapted from CMHC Rental Market Survey, October {survey_end}"
+)
 caption_cpi <- str_c(caption_cmhc, "; Statistics Canada table 18-10-0004-01")
 
 # CMHC surveys in early October, so a "survey year" runs October to September
@@ -88,11 +89,14 @@ cmhc_completions <- function(geo_uid) {
 # get_cmhc() turns both "++" (change not significantly different from zero) and
 # "**" (suppressed) into NA, and drops CMHC's quality grades (a to d), so read
 # them from the raw export. Each value's grade sits in the column after it.
-cmhc_raw <- function(
-  series,
-  breakdown = "Historical Time Periods",
-  bedroom = "Total"
-) {
+# Each (series, breakdown) table is downloaded once and kept here, since every
+# bedroom type reads the same table.
+cmhc_raw_tables <- new.env()
+cmhc_raw_table <- function(series, breakdown) {
+  key <- str_c(series, breakdown, sep = "|")
+  if (!is.null(cmhc_raw_tables[[key]])) {
+    return(cmhc_raw_tables[[key]])
+  }
   pattern <- "^cmhc_.*csv$"
   unlink(list.files(tempdir(), pattern, full.names = TRUE))
   invisible(cmhc_rms(series, breakdown))
@@ -108,6 +112,15 @@ cmhc_raw <- function(
     na = character(),
     trim_ws = FALSE
   )
+  cmhc_raw_tables[[key]] <- tab
+  tab
+}
+cmhc_raw <- function(
+  series,
+  breakdown = "Historical Time Periods",
+  bedroom = "Total"
+) {
+  tab <- cmhc_raw_table(series, breakdown)
   header <- tab %>% slice(1) %>% unlist(use.names = FALSE)
   column <- which(header == bedroom)
   stopifnot(length(column) == 1)
@@ -127,7 +140,6 @@ city_history <- function(series, bedroom = "Total") {
   cmhc_raw(series, bedroom = bedroom) %>%
     filter(str_ends(label, "October")) %>%
     transmute(
-      zone = city_label,
       year = as.integer(str_sub(label, 1, 4)),
       raw,
       value,
@@ -184,7 +196,7 @@ deflate <- function(value, year) {
 #| include: false
 permits <- get_edmonton_building_permit_data(
   cache_dir = path.expand(Sys.getenv("EDMONTON_BP_CACHE_PATH")),
-  end_date = "2026-12-05"
+  end_date = as.character(permit_end)
 ) %>%
   filter_edmonton_residential() %>%
   filter(units_added >= 1, work_type != "(04) Excavation") %>%
@@ -250,14 +262,10 @@ stopifnot(
   bylaw_built %>% filter(year == 2024) %>% pull(new_bylaw_share) < 0.1,
   bylaw_built %>% filter(year == survey_end) %>% pull(new_bylaw_share) > 0.9
 )
-bylaw_in <- function(y) {
-  bylaw_built %>% filter(year == y) %>% pull(new_bylaw) %>% scales::comma()
-}
 
-# The first wave of homes permitted under the bylaw, in 2024 and 2025, arrived
-# in volume in the 2026 survey year (October 2025 to September 2026): the
-# biggest share of them by far, though some are still being built. On the
-# survey-year axis that starts at the 2025 point.
+# The first wave of homes permitted under the bylaw, in 2024 and 2025: the
+# largest share of them reached occupancy in the 2026 survey year (October 2025
+# to September 2026), though some are still being built.
 first_wave <- infill %>%
   st_drop_geometry() %>%
   filter(
@@ -281,12 +289,9 @@ stopifnot(
     pull(share) >
     0.4
 )
-# Nearly all of this year's infill completions were permitted under the bylaw
-# (see the permit-lag paragraph below), so most of it reaches the market here
+# Marks the middle of the survey year in which this first wave arrives, since
+# nearly all of this year's infill completions were permitted under the bylaw
 bylaw_arrival_x <- survey_end - 0.5
-
-# Infill homes in Downtown and mature neighbourhoods over the last three survey years
-core_added <- occupied_total %>% filter(year >= 2024) %>% pull(units) %>% sum()
 
 # The usual palette for project types
 type_levels <- permits %>% pull(project_type) %>% levels()
@@ -450,7 +455,33 @@ stopifnot(
 #| include: false
 pct <- function(x) scales::percent(x, accuracy = 0.1)
 units_in <- function(y) occupied_total %>% filter(year == y) %>% pull(units)
-infl_in <- function(y) cpi %>% filter(year == y) %>% pull(inflation) %>% pct()
+
+# Fiveplex to eightplex homes permitted in Downtown and mature neighbourhoods
+core_fiveplex_permits <- permits %>%
+  st_drop_geometry() %>%
+  filter(
+    project_type == "Fiveplex to Eightplex",
+    neighbourhood_type %in% c("Downtown", "Mature")
+  )
+fiveplex_permitted_2025 <- core_fiveplex_permits %>%
+  filter(year(date_issued) == 2025) %>%
+  pull(units_added) %>%
+  sum()
+# ...and their share of every home permitted citywide, January to September 2026
+permits_q3 <- permits %>%
+  st_drop_geometry() %>%
+  filter(date_issued >= as.Date("2026-01-01"), date_issued <= as.Date("2026-09-30"))
+fiveplex_share_q3 <- sum(
+  permits_q3$units_added[
+    permits_q3$project_type == "Fiveplex to Eightplex" &
+      permits_q3$neighbourhood_type %in% c("Downtown", "Mature")
+  ]
+) /
+  sum(permits_q3$units_added)
+# Of the 2024-25 bylaw infill, the share that reached occupancy this survey year
+first_wave_share <- first_wave %>%
+  filter(finished == as.character(survey_end)) %>%
+  pull(share)
 share_in <- function(y) {
   city_completions %>% filter(year == y) %>% pull(share) %>% pct()
 }
@@ -475,15 +506,6 @@ city_nominal <- function(b, y = survey_end) {
 vac_in <- function(b = 1, y = survey_end) pct(city_pick(1, b, y))
 
 infill_multiple <- units_in(survey_end) / units_in(first_year)
-multiple_word <- c("Two", "Three", "Four", "Five", "Six")[
-  round(infill_multiple) - 1
-]
-fiveplex_in <- function(y) {
-  occupied %>%
-    filter(year == y, project_type == "Fiveplex to Eightplex") %>%
-    pull(units) %>%
-    scales::comma()
-}
 
 # The year before the last survey year with a completion share at least as high
 share_peak_year <- survey_end - 1
@@ -504,7 +526,13 @@ stopifnot(
   # "Rents stopped rising": nearly flat before inflation, falling after it
   abs(city_nominal(1)) < 0.01,
   city_pick(2, 1) < 0,
-  city_pick(2, 2) < 0
+  city_pick(2, 2) < 0,
+  # Prose figures: about 2,600 fiveplex-to-eightplex homes permitted in 2025,
+  # about 23% of homes permitted through Q3 2026, and the largest share of the
+  # first wave of bylaw infill (but not most of it) occupied this year
+  between(fiveplex_permitted_2025, 2400, 2800),
+  between(fiveplex_share_q3, 0.2, 0.25),
+  between(first_wave_share, 0.4, 0.5)
 )
 ```
 
@@ -564,28 +592,6 @@ stopifnot(
 ```
 
 ```{r}
-#| label: rental-universe
-#| include: false
-# How many purpose-built rental homes CMHC counts in the City, and roughly how
-# many sat empty in October
-universe <- cmhc_rms("Rental Universe") %>%
-  filter(month(Date) == 10, `Bedroom Type` == "Total") %>%
-  transmute(year = year(Date), homes = Value)
-universe_at <- function(y) universe %>% filter(year == y) %>% pull(homes)
-universe_added <- universe_at(survey_end) - universe_at(first_year)
-empty_at <- function(y) city_pick(1, 1, y) * universe_at(y)
-empty_added <- empty_at(survey_end) - empty_at(first_year)
-empty_ratio <- empty_at(survey_end) / empty_at(first_year)
-stopifnot(
-  # "Purpose-built rentals added far more homes than infill did"
-  universe_added > core_added,
-  between(empty_added, 2000, 3500),
-  # "More than twice as many empty homes"
-  empty_ratio > 2
-)
-```
-
-```{r}
 #| label: quartile-data
 #| include: false
 # CMHC's apartment vacancy by rent quartile for the City of Edmonton. Quartile 1
@@ -638,7 +644,10 @@ stopifnot(
   q_pick(4, survey_end - 1) ==
     max(map_dbl(1:4, function(q) q_pick(q, survey_end - 1))),
   q_pick(1) == max(map_dbl(1:4, q_pick)),
-  q_pick(4) < q_pick(4, survey_end - 1)
+  q_pick(4) < q_pick(4, survey_end - 1),
+  # The cheapest quarter's vacancy rose the most
+  which.max(map_dbl(1:4, function(q) q_pick(q) - q_pick(q, survey_end - 1))) ==
+    1
 )
 ```
 
@@ -648,11 +657,11 @@ For Edmonton, this is an especially pertinent release, as we're finally getting 
 
 Edmonton's new zoning bylaw took effect in 2024, but [the permits came slowly](../q3-building-permits/), ramping up in 2025 and continuing through 2026.
 In these past two years, small-scale infill has become a key part of Edmonton's overall housing supply.
-Through Q3 2026, five to eight unit rowhomes in mature neighbourhoods made up 22% of all permitted homes citywide.
+Through Q3 2026, five to eight unit rowhomes in Downtown and mature neighbourhoods made up `r pct(fiveplex_share_q3)` of all permitted homes citywide.
 And that's not counting other infill types.
 
 People cannot live in a building permit though.
-While we've permitted a lot of small-scale infill, the new homes are only ready for occupancy this year as they take around 18 months be completed.
+While we've permitted a lot of small-scale infill, the new homes are only ready for occupancy this year as they take about `r round(permit_lag_months)` months from permit to move-in.
 
 Now that the infill homes are finally on the market, let's take a look at some outcomes.
 I'll take a different view at building permits, this time by occupancy date instead of permit date, and then look at some indicators from this year's CMHC rental market survey for Edmonton.
@@ -660,7 +669,7 @@ I'll take a different view at building permits, this time by occupancy date inst
 ## Key facts
 
 -   **`r scales::comma(units_in(survey_end))` infill homes in Downtown and mature neighbourhoods** were permitted for occupancy in `r survey_end`, up from `r scales::comma(units_in(first_year))` in `r first_year`.
--   **Infill was nearly two-thirds of the increase in new homes.** `r scales::comma(diff(pull(infill_share, all)))` more homes were permitted for occupancy in `r survey_end` than in `r survey_end - 1`, and `r scales::comma(diff(pull(infill_share, infill)))` of them were infill in Downtown and mature neighbourhoods. That's about 1 in every 5 new homes in the city.
+-   **Infill was about two-thirds of the increase in new homes.** `r scales::comma(diff(pull(infill_share, all)))` more homes were permitted for occupancy in `r survey_end` than in `r survey_end - 1`, and `r scales::comma(diff(pull(infill_share, infill)))` of them were infill in Downtown and mature neighbourhoods. Overall, infill was `r pct(infill_share$share[2])` of all homes granted occupancy in `r survey_end`.
 -   **Vacancy doubled.** Edmonton's rental vacancy rate rose from `r vac_in(1, first_year)` in `r first_year` to `r vac_in()` in `r survey_end`, back to where it was in 2019. And a rising vacancy rate means that...
 -   **Rents fell after inflation.** Rents in the same buildings fell `r pct(-city_pick(2, 1))` after inflation in `r survey_end`. In `r first_year` dollars, the average two-bedroom rents for `r rent_in(2, real = TRUE)`, `r scales::dollar(-rent_change_2bed, accuracy = 1)` less than a year earlier.
 -   **Family-sized rentals loosened the most.** Vacancy for homes with three or more bedrooms tripled, from `r vac_in(2, first_year)` to `r vac_in(2)`.
@@ -670,12 +679,13 @@ Want to skip the details on the data? [Jump straight to the results](#sec-result
 
 ## Data and methods
 
-Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Planning-Economy/General-Building-Permits/24uj-dj8v/about_data) has tracked building permits since 2009, with columns for building type, work type, location, units added, and more. It also has a column for the date the City granted occupancy, which is what I use in this post instead of the date the permit was issued. The cleaning is the same as in my [quarterly building permit posts](../q3-building-permits/index.qmd), with permits up to December 5, 2026. In short, I:
+Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Planning-Economy/General-Building-Permits/24uj-dj8v/about_data) has tracked building permits since 2009, with columns for building type, work type, location, units added, and more. It also has a column for the date the City granted occupancy, which is what I use in this post instead of the date the permit was issued. The cleaning is the same as in my [quarterly building permit posts](../q3-building-permits/index.qmd), with permits up to `r format(permit_end, "%B %-d, %Y")`. In short, I:
 
 -   Include residential building permits that added at least 1 unit, excluding excavation-only permits.
 -   Categorize each permit by *project type* (e.g. backyard house, duplex to fourplex, fiveplex to eightplex) and *neighbourhood type* (Downtown, mature, between mature and the Henday, and outside the Henday).
 -   Count homes, not permits, so a sixplex counts as six homes.
 -   Treat a home as finished when the City grants occupancy.
+-   Call a home *infill* if its project type is single detached, backyard house, duplex to fourplex, fiveplex to eightplex, or 9+ row house.
 
 The biggest limitation is that the occupancy data doesn't go back very far. The City only records occupancy for small-scale homes from January 2022, and for larger apartment buildings and conversions from January 2024. So, the infill share of all new homes only compares `r share_years[1]` and `r share_years[2]`.
 
@@ -689,16 +699,11 @@ CMHC counts a home as completed when construction ends, while the City counts it
 
 ## Rowhomes finally ready for move-in {#sec-results}
 
-As I've [previously discussed](../q3-building-permits/) in building permit posts, 2025 was the breakthrough year for the rowhome in Edmonton, with around 2,000 homes permitted in the newly legalized 5-8 unit category.
+As I've [previously discussed](../q3-building-permits/) in building permit posts, 2025 was the breakthrough year for the rowhome in Edmonton, with `r scales::comma(fiveplex_permitted_2025)` homes permitted in Downtown and mature neighbourhoods in the newly legalized 5-8 unit category.
 In @fig-infill, we can see that this flows through to occupancy in 2026, as there is a lag between building permit and completion.
 While 2025 was the breakthrough year for small-scale infill permits, 2026 is the breakthrough year for small-scale infill hitting the market.
 
-::: {.callout-note}
-
-Occupancy permit dates for small-scale residential only starts in 2022 and for larger apartments in 2024.
-I didn't include larger apartments in the plot to keep the years comparable.
-
-:::
+I didn't include larger apartments in the plot, since their occupancy dates only start in 2024, to keep the years comparable.
 
 
 ```{r}
@@ -726,7 +731,7 @@ ggplot(occupied) +
     x = "Year permitted for occupancy",
     y = "Number of homes",
     fill = NULL,
-    caption = "Jacob Dawang. Adapted from City of Edmonton Open Data"
+    caption = CAPTION_COE
   ) +
   theme_jd("light") +
   theme(legend.position = "bottom")
@@ -738,7 +743,7 @@ In aggregate, CMHC counted `r completed_in(survey_end)` homes completed in Edmon
 
 ::: {.callout-note}
 
-CMHC counts a building as a completion when construction ends and the City counts it as ready for occupancy when people can move in, so the same building can be in different categories. That's why CMHC's completed count dipped from `r completed_in(share_peak_year)` in `r share_peak_year` while the City's occupancy count rose.
+CMHC counts a building as a completion when construction ends and the City counts it as ready for occupancy when people can move in, so the same building can be in different years. That's why CMHC's completed count dipped from `r completed_in(share_peak_year)` in `r share_peak_year` to `r completed_in(survey_end)` in `r survey_end` while the City's occupancy count rose.
 
 :::
 
@@ -747,18 +752,18 @@ CMHC counts a building as a completion when construction ends and the City count
 All these new homes hitting the market has the predictable effect of increasing vacancy rates.
 With vacancy rates increasing, renters have more choice and finally, rents are going down after three years of high rent hikes. @fig-city-market shows that once the new housing supply hit the market in 2026 -- and 2025 to a lesser extent -- the vacancy rate has gotten back to a balanced market and rents are moderating.
 
-This is true also for all units on aggregate, but especially for the "family-friendly" three-bedroom homes.
+Vacancy rose for all units on aggregate too, but especially for the "family-friendly" three-bedroom homes.
 Their vacancy tripled from `r vac_in(2, first_year)` to `r vac_in(2)`, and their rents fell `r pct(-city_pick(2, 2))` after inflation.
 Edmonton's housing policies are making housing more affordable for small units, big units and everything in between.
 
 ```{r}
 #| label: fig-city-market
-#| fig-cap: "Vacancy and rent increases, City of Edmonton"
+#| fig-cap: "Vacancy and real rent change, City of Edmonton"
 #| fig-width: 9
 #| fig-height: 8
 market_from <- 2019
 city_x <- scale_x_continuous(
-  breaks = seq(market_from, survey_end, by = 2),
+  breaks = seq(survey_end, market_from, by = -2),
   limits = c(market_from, survey_end) + c(-0.5, 0.5)
 )
 vacancy_colours <- set_names(
@@ -803,7 +808,7 @@ p_vacancy <- city_market %>%
     "text",
     x = bylaw_arrival_x - 0.1,
     y = 0.075,
-    label = "Most new small-scale\ninfill hits the market",
+    label = "First wave of bylaw\ninfill arrives",
     hjust = 1,
     vjust = 1,
     size = 3.8,
@@ -836,7 +841,7 @@ p_prices <- ggplot(prices, aes(x = year, y = value, colour = bedrooms)) +
   city_x +
   scale_y_continuous(
     labels = scales::label_percent(),
-    limits = c(-0.055, 0.055)
+    limits = c(-1, 1) * ceiling(max(abs(prices$value)) * 200) / 200
   ) +
   labs(
     x = NULL,
@@ -849,7 +854,7 @@ p_vacancy /
   p_prices +
   plot_layout(heights = c(1, 1)) +
   plot_annotation(
-    title = "When vacancy rates rise, rents fall",
+    title = "When vacancy rates rise, rent growth falls",
     caption = str_c(caption_cpi, "; City of Edmonton Open Data"),
     theme = theme_jd("light")
   )
@@ -871,7 +876,7 @@ The data shows that rents rose while the bylaw's homes were still being built, a
 
 Let's put that in dollar values, as shown in @fig-rents.
 In constant `r first_year` dollars, the average two-bedroom went from `r rent_in(2, survey_end - 1, real = TRUE)` to `r rent_in(2, real = TRUE)` in the last year, and the average home from `r rent_in(1, survey_end - 1, real = TRUE)` to `r rent_in(1, real = TRUE)`.
-Even though these averages include brand-new buildings, which rent for more, every size of home still got more affordable.
+Even though these averages include brand-new buildings, which rent for more, each size of home shown still got more affordable.
 
 ```{r}
 #| label: fig-rents
@@ -895,7 +900,7 @@ rents %>%
     "text",
     x = bylaw_arrival_x - 0.1,
     y = -Inf,
-    label = "Most new small-scale\ninfill hits the market",
+    label = "First wave of bylaw\ninfill arrives",
     hjust = 1,
     vjust = -0.3,
     size = 3.8,
@@ -931,12 +936,13 @@ rents %>%
 ```
 
 
-To summarize, we permitted a lot of new homes in Edmonton in 2024-25, which were mostly completed in 2026.
+To summarize, we permitted a lot of infill homes in Edmonton in 2024-25, and the largest share of them (`r pct(first_wave_share)`) were completed in 2026.
 Many new homes hitting the market means that the vacancy rate increased.
 The vacancy rate increasing means that renters have more choice and landlords compete for tenants, offering incentives and lowering rent.
 
 ```{r}
 #| label: vacancy-scatter-data
+#| include: false
 city_all <- city_market %>% filter(bedrooms == bedroom_levels[[1]])
 scatter <- inner_join(
   city_all %>%
@@ -969,7 +975,13 @@ recent <- scatter %>%
 
 ggplot(scatter, aes(x = vacancy, y = value)) +
   geom_hline(yintercept = 0, linewidth = 0.3) +
-  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, linewidth = 0.7) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = FALSE,
+    linewidth = 0.7,
+    colour = "grey35"
+  ) +
   geom_point(
     data = scatter %>% filter(year < first_year),
     size = 2.5,
@@ -1111,7 +1123,6 @@ age_cma <- age_cma %>%
 cma_age_pick <- function(b, y = survey_end) {
   age_cma %>% filter(built == b, year == y) %>% pull(value)
 }
-cma_age_in <- function(...) pct(cma_age_pick(...))
 newest_built <- "2015 or later"
 cma_up <- age_cma %>%
   filter(year == survey_end, significant) %>%
@@ -1129,12 +1140,20 @@ stopifnot(
     first()),
   cma_age_pick(newest_built) ==
     max(age_cma %>% filter(year == survey_end) %>% pull(value)),
-  length(cma_up) >= 3
+  length(cma_up) >= 3,
+  # "Buildings from 1960 to 1989 saw the biggest increases"
+  as.character(
+    age_cma %>%
+      pivot_wider(id_cols = built, names_from = year, values_from = value) %>%
+      slice_max(.data[[as.character(survey_end)]] - .data[[as.character(survey_end - 1)]]) %>%
+      pull(built)
+  ) %in%
+    c("1960 to 1974", "1975 to 1989")
 )
 ```
 
 We can look at vacancy rates another way by building age in @fig-vacancy-age-cma.
-The oldest buildings saw the highest increase in vacancy rate, while the newest buildings remained flat.
+Buildings from 1960 to 1989 saw the biggest increases in vacancy rate, while the newest buildings remained flat.
 Older buildings have cheaper rents on average, just like used cars cost less than new cars.
 We can once again see moving chains in action.
 As people have moved into the newer buildings, the older buildings are the ones that have seen the highest increase in vacancy.
@@ -1145,9 +1164,9 @@ As people have moved into the newer buildings, the older buildings are the ones 
 
 ::: {.callout-note}
 
-Newer buildings always have higher absolute vacancy rate because they include new completions.
+Newer buildings usually have a higher vacancy rate because they include new completions.
 New completions put a cluster of new homes on the market all at once and take time to become occupied.
-That has systematically always raised the vacancy rate of newer buildings.
+That raises the vacancy rate of newer buildings.
 
 :::
 
@@ -1245,7 +1264,6 @@ measure_pick <- function(m, b, y = survey_end) {
     ) %>%
     pull(value)
 }
-measure_in <- function(...) pct(-measure_pick(...))
 
 stopifnot(
   nrow(rent_measures) == 3 * 2 * (survey_end - market_from + 1),
