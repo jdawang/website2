@@ -470,7 +470,10 @@ fiveplex_permitted_2025 <- core_fiveplex_permits %>%
 # ...and their share of every home permitted citywide, January to September 2026
 permits_q3 <- permits %>%
   st_drop_geometry() %>%
-  filter(date_issued >= as.Date("2026-01-01"), date_issued <= as.Date("2026-09-30"))
+  filter(
+    date_issued >= as.Date("2026-01-01"),
+    date_issued <= as.Date("2026-09-30")
+  )
 fiveplex_share_q3 <- sum(
   permits_q3$units_added[
     permits_q3$project_type == "Fiveplex to Eightplex" &
@@ -668,16 +671,16 @@ I'll take a different view at building permits, this time by occupancy date inst
 
 ## Key facts
 
--   **`r scales::comma(units_in(survey_end))` infill homes in Downtown and mature neighbourhoods** were permitted for occupancy in `r survey_end`, up from `r scales::comma(units_in(first_year))` in `r first_year`.
--   **Infill was about two-thirds of the increase in new homes.** `r scales::comma(diff(pull(infill_share, all)))` more homes were permitted for occupancy in `r survey_end` than in `r survey_end - 1`, and `r scales::comma(diff(pull(infill_share, infill)))` of them were infill in Downtown and mature neighbourhoods. Overall, infill was `r pct(infill_share$share[2])` of all homes granted occupancy in `r survey_end`.
+-   **`r scales::comma(units_in(survey_end))` small-scale infill homes in Downtown and mature neighbourhoods** were permitted for occupancy in `r survey_end`, up from `r scales::comma(units_in(first_year))` in `r first_year`.
+-   **Small-scale infill was about two-thirds of the increase in new homes.** `r scales::comma(diff(pull(infill_share, all)))` more homes were permitted for occupancy in `r survey_end` than in `r survey_end - 1`, and `r scales::comma(diff(pull(infill_share, infill)))` of them were infill in Downtown and mature neighbourhoods. Overall, small-scale infill was `r pct(infill_share$share[2])` of all homes granted occupancy in `r survey_end`.
 -   **Vacancy doubled.** Edmonton's rental vacancy rate rose from `r vac_in(1, first_year)` in `r first_year` to `r vac_in()` in `r survey_end`, back to where it was in 2019. And a rising vacancy rate means that...
 -   **Rents fell after inflation.** Rents in the same buildings fell `r pct(-city_pick(2, 1))` after inflation in `r survey_end`. In `r first_year` dollars, the average two-bedroom rents for `r rent_in(2, real = TRUE)`, `r scales::dollar(-rent_change_2bed, accuracy = 1)` less than a year earlier.
 -   **Family-sized rentals loosened the most.** Vacancy for homes with three or more bedrooms tripled, from `r vac_in(2, first_year)` to `r vac_in(2)`.
--   **The cheapest apartments now have the most room.** Vacancy in the cheapest quarter of apartments nearly doubled in a year, from `r q_in(1, survey_end - 1)` to `r q_in(1)`, while the priciest quarter fell from `r q_in(4, survey_end - 1)` to `r q_in(4)`.
-
-Want to skip the details on the data? [Jump straight to the results](#sec-results).
+-   **The most affordable rentals now have the most openings.** Vacancy in the cheapest 25% of apartments nearly doubled in a year, from `r q_in(1, survey_end - 1)` to `r q_in(1)`, while the priciest 25% fell from `r q_in(4, survey_end - 1)` to `r q_in(4)`.
 
 ## Data and methods
+
+_Want to skip the details on the data? [Jump straight to the results](#sec-results)._
 
 Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Planning-Economy/General-Building-Permits/24uj-dj8v/about_data) has tracked building permits since 2009, with columns for building type, work type, location, units added, and more. It also has a column for the date the City granted occupancy, which is what I use in this post instead of the date the permit was issued. The cleaning is the same as in my [quarterly building permit posts](../q3-building-permits/index.qmd), with permits up to `r format(permit_end, "%B %-d, %Y")`. In short, I:
 
@@ -685,7 +688,7 @@ Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Plannin
 -   Categorize each permit by *project type* (e.g. backyard house, duplex to fourplex, fiveplex to eightplex) and *neighbourhood type* (Downtown, mature, between mature and the Henday, and outside the Henday).
 -   Count homes, not permits, so a sixplex counts as six homes.
 -   Treat a home as finished when the City grants occupancy.
--   Call a home *infill* if its project type is single detached, backyard house, duplex to fourplex, fiveplex to eightplex, or 9+ row house.
+-   Call a home *small-scale infill* if its project type is single detached, backyard house, duplex to fourplex, fiveplex to eightplex, or 9+ row house.
 
 The biggest limitation is that the occupancy data doesn't go back very far. The City only records occupancy for small-scale homes from January 2022, and for larger apartment buildings and conversions from January 2024. So, the infill share of all new homes only compares `r share_years[1]` and `r share_years[2]`.
 
@@ -703,8 +706,12 @@ As I've [previously discussed](../q3-building-permits/) in building permit posts
 In @fig-infill, we can see that this flows through to occupancy in 2026, as there is a lag between building permit and completion.
 While 2025 was the breakthrough year for small-scale infill permits, 2026 is the breakthrough year for small-scale infill hitting the market.
 
+.
+::: {.callout-note}
+
 I didn't include larger apartments in the plot, since their occupancy dates only start in 2024, to keep the years comparable.
 
+:::
 
 ```{r}
 #| label: fig-infill
@@ -1145,7 +1152,10 @@ stopifnot(
   as.character(
     age_cma %>%
       pivot_wider(id_cols = built, names_from = year, values_from = value) %>%
-      slice_max(.data[[as.character(survey_end)]] - .data[[as.character(survey_end - 1)]]) %>%
+      slice_max(
+        .data[[as.character(survey_end)]] -
+          .data[[as.character(survey_end - 1)]]
+      ) %>%
       pull(built)
   ) %in%
     c("1960 to 1974", "1975 to 1989")
@@ -1158,7 +1168,7 @@ Older buildings have cheaper rents on average, just like used cars cost less tha
 We can once again see moving chains in action.
 As people have moved into the newer buildings, the older buildings are the ones that have seen the highest increase in vacancy.
 
-> Weaker demand for older, lower-cost rentals coincided with an expansion of newer supply. This gave existing tenants more options to move. Some renters may have moved into newer properties, freeing up units in older buildings. Incentives in some newer properties may have reduced the cost of upgrading, making them more competitive with older buildings. - [CMHC 2026 Rental Market Report](https://www.cmhc-schl.gc.ca/professionals/housing-markets-data-and-research/market-reports/rental-market-reports-major-centres) 
+> Weaker demand for older, lower-cost rentals coincided with an expansion of newer supply. This gave existing tenants more options to move. Some renters may have moved into newer properties, freeing up units in older buildings. Incentives in some newer properties may have reduced the cost of upgrading, making them more competitive with older buildings. -- [CMHC 2026 Rental Market Report](https://www.cmhc-schl.gc.ca/professionals/housing-markets-data-and-research/market-reports/rental-market-reports-major-centres) 
 
 
 
