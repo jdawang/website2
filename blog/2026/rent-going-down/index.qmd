@@ -2,12 +2,13 @@
 title: "The rent is going down"
 date: "2026-12-14"
 author: "Jacob Dawang"
-categories: [housing, edmonton, zoning, rent]
-description: "Edmonton's infill homes are finally on the market. Along with the rest of Edmonton's housing supply, they've helped double rental vacancy and stop rents rising."
+categories: [housing, edmonton, zoning, rent, vacancy]
+description: "Edmonton's infill homes are finally on the market. Along with the rest of Edmonton's housing supply, they've helped double rental vacancy and decrease rent."
 link-external-newwindow: true
 link-external-icon: false
 execute:
   cache: false
+image: glenwood.png
 ---
 
 ```{r}
@@ -302,51 +303,6 @@ type_colours <- set_names(
 ```
 
 ```{r}
-#| label: infill-share
-#| include: false
-# Infill's share of every new home the City granted occupancy. The City only
-# records occupancy for larger apartment buildings and conversions from January
-# 2024, so the survey years ending September 2025 and 2026 are the only two
-# with every building type counted.
-share_years <- c(survey_end - 1, survey_end)
-infill_share <- permits %>%
-  st_drop_geometry() %>%
-  filter(
-    !is.na(occupancy_granted_date),
-    occupancy_granted_date >= date_issued
-  ) %>%
-  mutate(year = survey_year(occupancy_granted_date)) %>%
-  filter(year %in% share_years) %>%
-  mutate(
-    core_infill = project_type %in%
-      infill_types &
-      neighbourhood_type %in% c("Downtown", "Mature")
-  ) %>%
-  group_by(year) %>%
-  summarize(
-    all = sum(units_added),
-    infill = sum(units_added[core_infill]),
-    .groups = "drop"
-  ) %>%
-  arrange(year) %>%
-  mutate(share = infill / all)
-share_growth <- infill_share %>%
-  summarize(growth = diff(infill) / diff(all)) %>%
-  pull(growth)
-stopifnot(
-  nrow(infill_share) == 2,
-  # Same infill count as the occupancy chart
-  infill_share %>%
-    left_join(occupied_total, by = join_by(year)) %>%
-    summarize(same = all(infill == units)) %>%
-    pull(same),
-  # The text says "about 1 in 5" and "about two-thirds of the increase"
-  between(infill_share %>% slice(2) %>% pull(share), 0.18, 0.22),
-  between(share_growth, 0.6, 0.7)
-)
-```
-
-```{r}
 #| label: city-market-data
 #| include: false
 # The City of Edmonton from CMHC alone: completions, then vacancy and same-sample
@@ -481,7 +437,7 @@ fiveplex_share_q3 <- sum(
   ]
 ) /
   sum(permits_q3$units_added)
-# Of the 2024-25 bylaw infill, the share that reached occupancy this survey year
+# Of the 2024-25 RS infill, the share that reached occupancy this survey year
 first_wave_share <- first_wave %>%
   filter(finished == as.character(survey_end)) %>%
   pull(share)
@@ -532,7 +488,7 @@ stopifnot(
   city_pick(2, 2) < 0,
   # Prose figures: about 2,600 fiveplex-to-eightplex homes permitted in 2025,
   # about 23% of homes permitted through Q3 2026, and the largest share of the
-  # first wave of bylaw infill (but not most of it) occupied this year
+  # first wave of RS infill (but not most of it) occupied this year
   between(fiveplex_permitted_2025, 2400, 2800),
   between(fiveplex_share_q3, 0.2, 0.25),
   between(first_wave_share, 0.4, 0.5)
@@ -656,24 +612,24 @@ stopifnot(
 
 Last week, the Canada Mortgage and Housing Corporation (CMHC) released its 2026 Rental Market Survey (RMS).
 It covers key housing indicators such as vacancy rate, rent levels and rent change for major cities across Canada.
-For Edmonton, this is an especially pertinent release, as we're finally getting the wave of supply on the market -- especially infill supply.
+For Edmonton, it's the first survey since the wave of new infill reached the market.
 
 Edmonton's new zoning bylaw took effect in 2024, but [the permits came slowly](../q3-building-permits/), ramping up in 2025 and continuing through 2026.
+The bylaw created the RS zone, which currently allows up to 8 units at a height of 9.5m on any residential lot in established neighbourhoods, subject to 75m^2^ of lot area per unit.
+
 In these past two years, small-scale infill has become a key part of Edmonton's overall housing supply.
-Through Q3 2026, five to eight unit rowhomes in Downtown and mature neighbourhoods made up `r pct(fiveplex_share_q3)` of all permitted homes citywide.
+Through Q3 2026, five- to eight-unit rowhomes in Downtown and mature neighbourhoods made up `r pct(fiveplex_share_q3)` of all permitted homes citywide.
 And that's not counting other infill types.
 
-People cannot live in a building permit though.
-While we've permitted a lot of small-scale infill, the new homes are only ready for occupancy this year as they take about `r round(permit_lag_months)` months from permit to move-in.
+People can't live in a building permit, though.
+Homes take about `r round(permit_lag_months)` months from permit to move-in, so most of this infill is only ready this year.
 
-Now that the infill homes are finally on the market, let's take a look at some outcomes.
-I'll take a different view at building permits, this time by occupancy date instead of permit date, and then look at some indicators from this year's CMHC rental market survey for Edmonton.
+Now that people are moving in, I look at permits by occupancy date instead of permit date, then at what this year's rental survey says about vacancy and rent.
 
 ## Key facts
 
--   **`r scales::comma(units_in(survey_end))` small-scale infill homes in Downtown and mature neighbourhoods** were permitted for occupancy in `r survey_end`, up from `r scales::comma(units_in(first_year))` in `r first_year`.
--   **Small-scale infill was about two-thirds of the increase in new homes.** `r scales::comma(diff(pull(infill_share, all)))` more homes were permitted for occupancy in `r survey_end` than in `r survey_end - 1`, and `r scales::comma(diff(pull(infill_share, infill)))` of them were infill in Downtown and mature neighbourhoods. Overall, small-scale infill was `r pct(infill_share$share[2])` of all homes granted occupancy in `r survey_end`.
--   **Vacancy doubled.** Edmonton's rental vacancy rate rose from `r vac_in(1, first_year)` in `r first_year` to `r vac_in()` in `r survey_end`, back to where it was in 2019. And a rising vacancy rate means that...
+-   **`r scales::comma(units_in(survey_end))` small-scale infill homes in Downtown and mature neighbourhoods** were granted occupancy in `r survey_end`, up from `r scales::comma(units_in(first_year))` in `r first_year`.
+-   **Vacancy doubled.** Edmonton's rental vacancy rate rose from `r vac_in(1, first_year)` in `r first_year` to `r vac_in()` in `r survey_end`, back to where it was in 2019.
 -   **Rents fell after inflation.** Rents in the same buildings fell `r pct(-city_pick(2, 1))` after inflation in `r survey_end`. In `r first_year` dollars, the average two-bedroom rents for `r rent_in(2, real = TRUE)`, `r scales::dollar(-rent_change_2bed, accuracy = 1)` less than a year earlier.
 -   **Family-sized rentals loosened the most.** Vacancy for homes with three or more bedrooms tripled, from `r vac_in(2, first_year)` to `r vac_in(2)`.
 -   **The most affordable rentals now have the most openings.** Vacancy in the cheapest 25% of apartments nearly doubled in a year, from `r q_in(1, survey_end - 1)` to `r q_in(1)`, while the priciest 25% fell from `r q_in(4, survey_end - 1)` to `r q_in(4)`.
@@ -682,7 +638,7 @@ I'll take a different view at building permits, this time by occupancy date inst
 
 _Want to skip the details on the data? [Jump straight to the results](#sec-results)._
 
-Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Planning-Economy/General-Building-Permits/24uj-dj8v/about_data) has tracked building permits since 2009, with columns for building type, work type, location, units added, and more. It also has a column for the date the City granted occupancy, which is what I use in this post instead of the date the permit was issued. The cleaning is the same as in my [quarterly building permit posts](../q3-building-permits/index.qmd), with permits up to `r format(permit_end, "%B %-d, %Y")`. In short, I:
+Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Planning-Economy/General-Building-Permits/24uj-dj8v/about_data) has tracked building permits since 2009, with columns for building type, work type, location, units added, and more. It also has a column for the date the City granted occupancy, which is what I use in this post instead of the date the permit was issued. The cleaning is the same as in my [quarterly building permit posts](../q3-building-permits/), with permits up to `r format(permit_end, "%B %-d, %Y")`. In short, I:
 
 -   Include residential building permits that added at least 1 unit, excluding excavation-only permits.
 -   Categorize each permit by *project type* (e.g. backyard house, duplex to fourplex, fiveplex to eightplex) and *neighbourhood type* (Downtown, mature, between mature and the Henday, and outside the Henday).
@@ -690,7 +646,7 @@ Edmonton's [general building permit data](https://data.edmonton.ca/Urban-Plannin
 -   Treat a home as finished when the City grants occupancy.
 -   Call a home *small-scale infill* if its project type is single detached, backyard house, duplex to fourplex, fiveplex to eightplex, or 9+ row house.
 
-The biggest limitation is that the occupancy data doesn't go back very far. The City only records occupancy for small-scale homes from January 2022, and for larger apartment buildings and conversions from January 2024. So, the infill share of all new homes only compares `r share_years[1]` and `r share_years[2]`.
+The biggest limitation is that the occupancy data doesn't go back very far. The City only records occupancy for small-scale homes from January 2022, and for larger apartment buildings and conversions from January 2024. So, @fig-infill leaves out larger apartment buildings, because earlier years wouldn't be comparable.
 
 Rents and vacancy come from [CMHC's Rental Market Survey](https://www.cmhc-schl.gc.ca/professionals/housing-markets-data-and-research/market-reports/rental-market-reports-major-centres) for the City of Edmonton, and completed homes from CMHC's Starts and Completions Survey.
 One figure, @fig-vacancy-age-cma, uses the Edmonton region (census metropolitan area) instead, because only CMHC's regional report tables split out buildings from 2015 on.
@@ -698,18 +654,14 @@ The rental survey is taken in early October, so every "year" in this post runs f
 
 For rent change, I use CMHC's same-sample change ("rents in the same buildings"): it only compares buildings that were surveyed in both years, so newer, more expensive homes entering the survey don't count as rent increases. All rent changes and dollar rents are after inflation, using Statistics Canada's all-items Consumer Price Index for Edmonton in October. Where CMHC finds no statistically significant change in rent, I count it as zero before adjusting for inflation. The average rents in @fig-rents are in `r first_year` dollars and are not same-sample: they include homes new to the survey. As a check, the [appendix](#sec-robustness) works out rent change from average and median rents, counting new buildings, and comes to the same conclusion.
 
-CMHC counts a home as completed when construction ends, while the City counts it when people can move in, so the same building can land in different years in the two sources.
-
 ## Rowhomes finally ready for move-in {#sec-results}
 
-As I've [previously discussed](../q3-building-permits/) in building permit posts, 2025 was the breakthrough year for the rowhome in Edmonton, with `r scales::comma(fiveplex_permitted_2025)` homes permitted in Downtown and mature neighbourhoods in the newly legalized 5-8 unit category.
-In @fig-infill, we can see that this flows through to occupancy in 2026, as there is a lag between building permit and completion.
-While 2025 was the breakthrough year for small-scale infill permits, 2026 is the breakthrough year for small-scale infill hitting the market.
+As I covered in my [building permit posts](../q3-building-permits/), 2025 was the breakthrough year for the rowhome in Edmonton, with `r scales::comma(fiveplex_permitted_2025)` homes permitted in Downtown and mature neighbourhoods in the newly legalized five- to eight-unit category.
+@fig-infill shows those permits turning into homes: 2025 was the breakthrough year for rowhome permits, and 2026 is the breakthrough year for people moving in.
 
-.
 ::: {.callout-note}
 
-I didn't include larger apartments in the plot, since their occupancy dates only start in 2024, to keep the years comparable.
+The chart leaves out larger apartment buildings. Their occupancy dates only start in 2024, so earlier years wouldn't be comparable.
 
 :::
 
@@ -733,9 +685,9 @@ ggplot(occupied) +
     expand = expansion(c(0, 0.15))
   ) +
   labs(
-    title = "Small-scale infill is driving the increase in new homes",
+    title = "Small-scale infill homes granted occupancy have tripled since 2023",
     subtitle = "Homes finished in Downtown and mature neighbourhoods, not counting apartment buildings",
-    x = "Year permitted for occupancy",
+    x = "Year granted occupancy",
     y = "Number of homes",
     fill = NULL,
     caption = CAPTION_COE
@@ -745,8 +697,7 @@ ggplot(occupied) +
 ```
 
 Of course, while infill is now a huge part of the housing supply story, the rest of the city was building too.
-In aggregate, CMHC counted `r completed_in(survey_end)` homes completed in Edmonton in `r survey_end`, `r share_in(survey_end)` of the homes that already existed. `r share_peak_year`'s `r share_in(share_peak_year)` was the highest since `r share_since`.
-
+CMHC counted `r completed_in(survey_end)` homes completed in Edmonton in `r survey_end`, or `r share_in(survey_end)` of the total housing stock. That's just below `r share_peak_year`'s `r share_in(share_peak_year)` stock which was the highest percent increase in housing stock since `r share_since`.
 
 ::: {.callout-note}
 
@@ -756,12 +707,12 @@ CMHC counts a building as a completion when construction ends and the City count
 
 ## Renters have more choice
 
-All these new homes hitting the market has the predictable effect of increasing vacancy rates.
-With vacancy rates increasing, renters have more choice and finally, rents are going down after three years of high rent hikes. @fig-city-market shows that once the new housing supply hit the market in 2026 -- and 2025 to a lesser extent -- the vacancy rate has gotten back to a balanced market and rents are moderating.
+All these new homes predictably pushed vacancy up.
+With more vacancy, renters have more choice, and rents finally fell after three years of high rent hikes. @fig-city-market shows that as new supply arrived in 2025, and much more in 2026, vacancy climbed back into CMHC's balanced range and rents fell after inflation.
 
-Vacancy rose for all units on aggregate too, but especially for the "family-friendly" three-bedroom homes.
-Their vacancy tripled from `r vac_in(2, first_year)` to `r vac_in(2)`, and their rents fell `r pct(-city_pick(2, 2))` after inflation.
-Edmonton's housing policies are making housing more affordable for small units, big units and everything in between.
+Vacancy rose most for three-bedroom homes, tripling from the recent low of `r vac_in(2, first_year)` in `r first_year` to `r vac_in(2)` in 2026.
+Their rents also fell `r pct(-city_pick(2, 2))` when adjusting for inflation.
+Edmonton's housing policy is making homes more affordable, from small units to big ones.
 
 ```{r}
 #| label: fig-city-market
@@ -815,7 +766,7 @@ p_vacancy <- city_market %>%
     "text",
     x = bylaw_arrival_x - 0.1,
     y = 0.075,
-    label = "First wave of bylaw\ninfill arrives",
+    label = "First wave of RS zone\ninfill arrives",
     hjust = 1,
     vjust = 1,
     size = 3.8,
@@ -877,13 +828,13 @@ stopifnot(between(city_pick(1, 1), balanced_vacancy[1], balanced_vacancy[2]))
 stopifnot(city_pick(1, 1, first_year) < balanced_vacancy[1])
 ```
 
-Some folks on social media have tried to pin the 2024 and 2025 increases on the new zoning bylaw, since it took effect in January 2024.
+Some folks on social media have tried to pin the 2024 and 2025 rent increases on the new zoning bylaw, since it took effect in January 2024.
 But again, people can't live in a permit.
 The data shows that rents rose while the bylaw's homes were still being built, and fell once people could move into them.
 
-Let's put that in dollar values, as shown in @fig-rents.
+@fig-rents shows the same thing in dollars.
 In constant `r first_year` dollars, the average two-bedroom went from `r rent_in(2, survey_end - 1, real = TRUE)` to `r rent_in(2, real = TRUE)` in the last year, and the average home from `r rent_in(1, survey_end - 1, real = TRUE)` to `r rent_in(1, real = TRUE)`.
-Even though these averages include brand-new buildings, which rent for more, each size of home shown still got more affordable.
+Even though these averages include brand-new buildings, which rent for more, every size of home still got cheaper.
 
 ```{r}
 #| label: fig-rents
@@ -907,7 +858,7 @@ rents %>%
     "text",
     x = bylaw_arrival_x - 0.1,
     y = -Inf,
-    label = "First wave of bylaw\ninfill arrives",
+    label = "First wave of RS zone\ninfill arrives",
     hjust = 1,
     vjust = -0.3,
     size = 3.8,
@@ -943,9 +894,8 @@ rents %>%
 ```
 
 
-To summarize, we permitted a lot of infill homes in Edmonton in 2024-25, and the largest share of them (`r pct(first_wave_share)`) were completed in 2026.
-Many new homes hitting the market means that the vacancy rate increased.
-The vacancy rate increasing means that renters have more choice and landlords compete for tenants, offering incentives and lowering rent.
+The largest share of the infill permitted in 2024-25 (`r pct(first_wave_share)`) was granted occupancy in 2026.
+More homes pushed vacancy up, and higher vacancy means landlords compete for tenants with incentives and lower rents.
 
 ```{r}
 #| label: vacancy-scatter-data
@@ -965,7 +915,7 @@ scatter <- inner_join(
 stopifnot(all(scatter %>% filter(vacancy > 0.05) %>% pull(value) < 0))
 ```
 
-@fig-vacancy-scatter shows how higher vacancy rates improve housing affordability. 
+@fig-vacancy-scatter shows how higher vacancy rates improve housing affordability.
 Every year since `r min(pull(scatter, year))` with vacancy above 5% has seen rents fall after inflation, and `r survey_end` was no exception.
 
 ```{r}
@@ -1017,14 +967,27 @@ ggplot(scatter, aes(x = vacancy, y = value)) +
 
 ## The most affordable homes opened up the most
 
-Some groups are saying that the new homes aren't affordable and that it's harming affordability.
-Never mind that new three-bedroom rowhomes in Edmonton are going for around \$2,000, well within reach for a middle-class family in Edmonton.
-But, even if the new rowhomes were expensive, empirical studies have shown that they still help affordability through moving chains. A family renting a two-bedroom apartment moves into a new rowhouse. Their apartment is now for rent. Maybe a couple moves out of a basement suite to take it, and that suite is now for rent too. Every new home starts a chain like this, and the chain ends with a home empty somewhere else, often a cheaper one. In Canada, a [CMHC-commissioned study](https://assets.cmhc-schl.gc.ca/sf/project/archive/research_6/filtering_en.pdf) found that every 100 new units in Montreal or Vancouver free up roughly 50 homes in the cheapest quarter of their neighbourhoods. Studies in the [US](https://doi.org/10.1016/j.jue.2021.103383) and [Helsinki](https://doi.org/10.1016/j.jue.2022.103528) find much the same.
+Some critics argue that new homes are too expensive to help affordability.
+This ignores that the new three-bedroom infill rowhomes routinely rent for around \$2,000, within reach of a middle-class family.
 
-And we can see this effect on display in Edmonton.
-@fig-quartiles-change shows that the cheapest apartments increased their vacancy the most in 2026, just as the new supply came on the market.
-The most expensive rentals' vacancy rate actually _decreased_.
-This shows that the new supply has actually helped the bottom of the market the most, and the top of the market the least.
+![A rowhome ad in Glenwood](glenwood.png){#fig-glenwood-ad width=75%}
+
+Even if the new rowhomes were expensive, we should not judge Edmonton's housing policy on whether new homes, which represent a small proportion of the housing stock, are affordable themselves (even though they are).
+Instead, we should judge Edmonton's housing policy on its outcomes for the entire housing market.
+If additional housing supply brings about broader market affordability, then that helps many more people than just those who live in new homes.
+
+That's where *moving chains* come in.
+A family renting a two-bedroom apartment moves into a new rowhome.
+Their apartment is now for rent.
+A couple moves out of a basement suite into that vacated apartment, and now that basement suite is now for rent too.
+Every new home starts a chain like this, and the chain ends with a home empty somewhere else, often a cheaper one.
+
+In the past few years, empirical research has provided evidence for the moving chain mechanism across the world. In Canada, a [CMHC-commissioned study](https://assets.cmhc-schl.gc.ca/sf/project/archive/research_6/filtering_en.pdf) found that every 100 new units in Montreal or Vancouver free up roughly 50 homes in the cheapest quarter of their neighbourhoods. Studies in the [US](https://doi.org/10.1016/j.jue.2021.103383) and [Helsinki](https://doi.org/10.1016/j.jue.2022.103528) find much the same.
+
+Edmonton is seeing moving chains in action now.
+@fig-quartiles-change shows that the most affordable apartments increased their vacancy the most in 2026, just as the new supply came on the market.
+The most expensive rentals' vacancy rate _decreased_.
+This shows that the new supply has helped the bottom of the market the most, and the top of the market the least.
 
 ```{r}
 #| label: fig-quartiles-change
@@ -1162,24 +1125,13 @@ stopifnot(
 )
 ```
 
-We can look at vacancy rates another way by building age in @fig-vacancy-age-cma.
+Building age tells the same story (@fig-vacancy-age-cma).
 Buildings from 1960 to 1989 saw the biggest increases in vacancy rate, while the newest buildings remained flat.
 Older buildings have cheaper rents on average, just like used cars cost less than new cars.
-We can once again see moving chains in action.
-As people have moved into the newer buildings, the older buildings are the ones that have seen the highest increase in vacancy.
+That's a moving chain: renters moved up into newer buildings and left vacancies in older, cheaper ones.
 
-> Weaker demand for older, lower-cost rentals coincided with an expansion of newer supply. This gave existing tenants more options to move. Some renters may have moved into newer properties, freeing up units in older buildings. Incentives in some newer properties may have reduced the cost of upgrading, making them more competitive with older buildings. -- [CMHC 2026 Rental Market Report](https://www.cmhc-schl.gc.ca/professionals/housing-markets-data-and-research/market-reports/rental-market-reports-major-centres) 
-
-
-
-::: {.callout-note}
-
-Newer buildings usually have a higher vacancy rate because they include new completions.
-New completions put a cluster of new homes on the market all at once and take time to become occupied.
-That raises the vacancy rate of newer buildings.
-
-:::
-
+> Weaker demand for older, lower-cost rentals coincided with an expansion of newer supply. This gave existing tenants more options to move. Some renters may have moved into newer properties, freeing up units in older buildings. Incentives in some newer properties may have reduced the cost of upgrading, making them more competitive with older buildings.
+> -- [CMHC 2026 Rental Market Report](https://www.cmhc-schl.gc.ca/professionals/housing-markets-data-and-research/market-reports/rental-market-reports-major-centres)
 
 ```{r}
 #| label: fig-vacancy-age-cma
@@ -1219,19 +1171,25 @@ age_cma %>%
   theme(legend.position = "bottom")
 ```
 
+::: {.callout-note}
+
+Newer buildings generally have a higher vacancy rate because new completions take time to lease up.
+It's not indicative of anything structural with new builds. 
+
+:::
 
 ## Conclusion
 
 This is what we hoped to see from Edmonton's zoning policy.
 We legalized more homes, builders built them, people are moving into them, and renters have more choice than they have had in years.
-A renter looking today faces a market with twice the vacancy rate as in `r first_year`, and the most affordable apartments have the highest vacancy of all.
-Landlords are now competing for tenants to fill their rentals for the first time since the post-COVID population boom began.
+A renter looking today faces a market with twice the vacancy rate of `r first_year`, and the most affordable apartments have the highest vacancy of all.
+For the first time since the post-COVID population boom began, landlords are competing for tenants.
 
 None of this is locked in.
 Danielle Smith's government has ordered Edmonton to bring back its old zoning rules.
-That would ban new rowhomes on most residential lots, allowing them only where the old RF3 zone used to be, and bring back parking minimums of typically one stall per home, which will kill infill housing.
+That would ban new rowhomes on most residential lots, allowing them only where the old RF3 zone used to be, and bring back parking minimums of typically one stall per home. That would kill most infill.
 City staff estimate the order could cost up to 2,700 rowhomes, the type of homes behind this year's numbers.
-If you want more affordable housing, lower rent, and more choice to live near transit, speak at the City Council public hearing at City Hall starting January 21.
+If you want lower rents and more housing choice, speak at the City Council public hearing starting January 21.
 Sign up for [Grow Together Edmonton's mailing list](https://growtogetheryeg.com/get-involved) and we'll let you know when registration opens and exactly how to make your voice heard.
 
 ```{r}
