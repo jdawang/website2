@@ -110,7 +110,7 @@ bp |>
 
 **Always use jdawangHelpers functions** for building permit processing, transit calculations, themes, and map layers. Do not copy code patterns from posts that predate jdawangHelpers — those implement manually what the package now handles. When in doubt, check the package source before writing new data processing code. Use `blog/2026/mli-select-edmonton/` as the canonical reference for jdawangHelpers usage. Use `blog/2026/zbr-two-year-review/` as the reference for writing style and tone.
 
-In the first R chunk, along with imports, always load the following options like the following. These set important API keys and cache paths for the cancensus and jdawangHelpers packages:
+In the first R chunk, along with imports, always load the following options like the following. These set important API keys and cache paths for the cancensus and jdawangHelpers packages (all env vars come from `~/.Renviron`):
 
 ```r
 options(
@@ -120,6 +120,8 @@ options(
   nextzen_API_key = Sys.getenv("NEXTZEN_API_KEY")
 )
 ```
+
+Posts using the `cmhc` package pass the `CMHC_CACHE_PATH` env var explicitly, e.g. `get_cmhc_geography(level = "ZONE", base_directory = path.expand(Sys.getenv("CMHC_CACHE_PATH")))`.
 
 ### Key exports
 
@@ -175,20 +177,23 @@ A standalone interactive page (not a blog post): MapLibre GL JS in plain HTML/JS
 Posts are mirrored to the ATmosphere as `site.standard.document` records with the
 [sequoia](https://sequoia.pub) CLI, so they show up in standard.site readers and indexers.
 
-Sequoia only scans `**/*.md` and builds the record's `textContent` from the raw file body,
-which would miss every computed figure, table and inline R value in a `.qmd`. So it never
-reads `blog/` directly. Instead `_sequoia/build_documents.py` generates one plain markdown
-document per post into `_sequoia/content/` (gitignored), taking metadata from the Quarto
-source front matter and the body as plaintext from the rendered HTML in `_site`. That
-generated tree is what `contentDir` in `sequoia.json` points at.
+Sequoia (0.5.8) scans `.md`, `.mdx` and `.qmd`, but it builds the record's `textContent` from
+the raw source body: R code goes in, and every computed figure, table and inline R value is
+missing. So it never reads `blog/` directly. Instead `_sequoia/build_documents.py` generates
+one document per post into `_sequoia/content/` (gitignored), taking metadata from the Quarto
+source front matter, the text as plaintext from the rendered HTML in `_site`, and the cover
+Quarto chose (`og:image`). That generated tree is what `contentDir` in `sequoia.json`
+points at.
 
 Publish manually after rendering — it needs PDS credentials, so CI never does it:
 
 ```bash
 quarto render
-uv run --script _sequoia/build_documents.py   # --check to preview without writing
+uv run --script _sequoia/build_documents.py
 sequoia publish --dry-run
 sequoia publish
+# only if that publish *created* a record (a new post): one more pass, see below
+uv run --script _sequoia/build_documents.py && sequoia publish
 git add .sequoia-state.json && git commit     # see below
 ```
 
@@ -203,17 +208,31 @@ git add .sequoia-state.json && git commit     # see below
   up there under "Skipped (no match)" — that is the reminder to publish it.
 - **CI verifies that you remembered to publish.** The last step of every build runs
   `build_documents.py --verify`, which re-hashes the generated documents and compares
-  them against the committed state, the same way sequoia decides create/update/skip —
-  so it needs no credentials. It fails the build if a post was never published, was
+  them against the committed state, the same way sequoia decides create/update/skip
+  (SHA-256 of the file followed by the base64 of its cover, as `getContentHash` does in
+  0.5.8) — so it needs no credentials. It fails the build if a post was never published, was
   edited since publishing, or was renamed and left a stale entry behind. It runs after
   the Cloudflare deploy so a stale publish state never costs you the preview. Practical
   consequence: **publish from the PR branch before merging**, not after.
+- **Keep the CI sequoia pin in step with your local version.** The hash scheme is
+  sequoia's, not ours: 0.5.8 started hashing the cover, which made every post look
+  changed and forced a full (update-only) republish. After upgrading, re-check
+  `getContentHash` and `verify_publish_state` agree, bump `sequoia-cli@` in
+  `.github/workflows/build-and-deploy.yml`, then republish.
 - **The adapter must carry `atUri` forward.** Sequoia decides create-vs-update from the
   content file's own front matter and writes the URI back there after creating a record.
   Since the sidecars are regenerated each run, the script re-reads those URIs out of
-  `.sequoia-state.json` and re-emits them byte-identically (last key, quoted) so the
-  content hash still matches. Break that and every publish creates duplicate records —
-  check with `sequoia publish --dry-run`, which should say "All posts are up to date".
+  `.sequoia-state.json` and re-emits them. Break that and every publish creates duplicate
+  records — `sequoia publish --dry-run` must never show a `+` line for an existing post.
+- **A new post takes two publishes.** On create, sequoia rewrites the whole front matter
+  with js-yaml, which the script's layout does not reproduce byte for byte, so the hash it
+  stores won't match the next regeneration (`--verify` fails). Rebuilding and publishing
+  once more updates the record with the script's own layout; afterwards the dry run says
+  "All posts are up to date".
+- **The text goes in the `textContent` front-matter field**, not the body
+  (`textContentField` in `sequoia.json`). Sequoia publishes that field verbatim, whereas a
+  body goes through remark, which escapes `_`, drops HTML-looking text and strips LaTeX
+  backslashes.
 - **Cover images are downscaled to under 900 KB** because sequoia hard-fails any cover
   at or over 1 MB. Posts whose `image:` is a remote URL just publish without one.
 - Publication verification is `/.well-known/site.standard.publication`, served from the

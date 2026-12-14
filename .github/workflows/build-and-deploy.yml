@@ -24,12 +24,14 @@ jobs:
 
       - name: Set up Quarto
         uses: quarto-dev/quarto-actions/setup@v2
+        with:
+          version: "1.10.19"
       
       - name: Render website
         uses: quarto-dev/quarto-actions/render@v2
 
       - name: Install sequoia
-        run: npm i -g sequoia-cli@0.5.7
+        run: npm i -g sequoia-cli@0.5.8
 
       # Preview deploys are public, so they must not claim to be the canonical home of
       # a document record. Dry run keeps the step exercised on every PR all the same.

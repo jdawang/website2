@@ -5,11 +5,13 @@
 # ///
 """Build standard.site sidecar documents for sequoia from the rendered Quarto site.
 
-Sequoia only globs ``**/*.md`` and builds ``textContent`` from the raw file body, so it
-cannot read ``.qmd`` at all, and would miss every computed figure, table and inline R
-value even if it could. This script sidesteps both problems: it writes one plain
-markdown document per post into ``_sequoia/content/``, with metadata taken from the
-Quarto source front matter and the body taken as plaintext from the *rendered* HTML.
+Sequoia (>= 0.5.8) can scan ``.qmd``, but it builds ``textContent`` from the raw source
+body, so it would publish R code and miss every computed figure, table and inline R
+value. This script writes one document per post into ``_sequoia/content/`` instead, with
+metadata taken from the Quarto source front matter and the text taken as plaintext from
+the *rendered* HTML. The text goes in the ``textContent`` front-matter field
+(``textContentField`` in sequoia.json), which sequoia publishes verbatim; a markdown body
+would go through remark, which escapes ``_`` and eats HTML- and LaTeX-looking text.
 
 Run after ``quarto render`` and before ``sequoia publish``:
 
@@ -19,6 +21,7 @@ Run after ``quarto render`` and before ``sequoia publish``:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import html
@@ -153,12 +156,14 @@ def build_cover(src: Path, dest: Path) -> int:
     fail(f"cannot fit {src} under {COVER_MAX_BYTES} bytes")
 
 
-def render_document(meta: dict, body: str) -> str:
-    """Serialize the sidecar.
+def render_document(meta: dict, text: str) -> str:
+    """Serialize the sidecar. JSON strings are valid YAML double-quoted scalars.
 
-    ``atUri`` is emitted last and quoted so the bytes match what sequoia itself writes
-    via updateFrontmatterWithAtUri. The content hash it stores covers the whole file,
-    so an identical layout is what keeps unchanged posts from being republished.
+    ``atUri`` must be carried forward: sequoia creates a new record for any document
+    without one, so dropping it would duplicate every post. When sequoia does create a
+    record it rewrites the whole front matter with js-yaml, which this layout cannot
+    match byte for byte, so a newly created post needs one more build + publish pass
+    before its stored hash matches what this script generates.
     """
     lines = ["---"]
     for key in ("title", "date", "description"):
@@ -169,10 +174,11 @@ def render_document(meta: dict, body: str) -> str:
         lines.append(f"categories: [{tags}]")
     if meta.get("image"):
         lines.append(f"image: {meta['image']}")
+    lines.append(f"textContent: {json.dumps(text, ensure_ascii=False)}")
     if meta.get("atUri"):
         lines.append(f'atUri: "{meta["atUri"]}"')
     lines.append("---")
-    return "\n".join(lines) + "\n\n" + body + "\n"
+    return "\n".join(lines) + "\n"
 
 
 def load_at_uris() -> dict[str, str]:
@@ -187,14 +193,22 @@ def load_at_uris() -> dict[str, str]:
     }
 
 
-def verify_publish_state(generated: dict[str, Path]) -> int:
+def content_hash(document: Path, cover: Path | None) -> str:
+    """Sequoia's getContentHash (0.5.8): SHA-256 over the file, then the base64 cover."""
+    digest = hashlib.sha256(document.read_bytes())
+    if cover is not None:
+        digest.update(base64.b64encode(cover.read_bytes()))
+    return digest.hexdigest()
+
+
+def verify_publish_state(generated: dict[str, tuple[Path, Path | None]]) -> int:
     """Check the freshly generated documents against the committed publish state.
 
     This mirrors sequoia's own create/update/skip decision without needing
-    credentials: it hashes each file exactly the way `getContentHash` does (plain
-    SHA-256 over the raw bytes) and compares against `.sequoia-state.json`. Anything
-    that does not line up means `sequoia publish` has not been run for this content,
-    and the deploy would ship a post with no document link tag.
+    credentials: it hashes each document the way `getContentHash` does and compares
+    against `.sequoia-state.json`. Anything that does not line up means
+    `sequoia publish` has not been run for this content, and the deploy would ship a
+    post with no document link tag (or a stale record).
     """
     if not STATE.exists():
         print(f"error: {STATE.name} is missing - run `sequoia publish`", file=sys.stderr)
@@ -202,11 +216,11 @@ def verify_publish_state(generated: dict[str, Path]) -> int:
 
     state = json.loads(STATE.read_text()).get("posts", {})
     unpublished, changed = [], []
-    for rel, path in sorted(generated.items()):
+    for rel, (document, cover) in sorted(generated.items()):
         entry = state.get(rel)
         if entry is None:
             unpublished.append(rel)
-        elif hashlib.sha256(path.read_bytes()).hexdigest() != entry.get("contentHash"):
+        elif content_hash(document, cover) != entry.get("contentHash"):
             changed.append(rel)
     stale = sorted(set(state) - set(generated))
 
@@ -224,7 +238,8 @@ def verify_publish_state(generated: dict[str, Path]) -> int:
             "Run, then commit .sequoia-state.json:\n"
             "    quarto render\n"
             "    uv run --script _sequoia/build_documents.py\n"
-            "    sequoia publish",
+            "    sequoia publish\n"
+            "If that publish created any new record, run the last two commands once more.",
             file=sys.stderr,
         )
         return 1
@@ -235,13 +250,7 @@ def verify_publish_state(generated: dict[str, Path]) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--check",
-        action="store_true",
-        help="report what would be written, without writing anything",
-    )
-    mode.add_argument(
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="write, then fail if any document is unpublished or changed since publish",
@@ -252,9 +261,9 @@ def main() -> None:
     at_uris = load_at_uris()
     warnings: list[str] = []
     rows: list[tuple[str, int, str]] = []
-    generated: dict[str, Path] = {}
+    generated: dict[str, tuple[Path, Path | None]] = {}
 
-    if not args.check and CONTENT.exists():
+    if CONTENT.exists():
         shutil.rmtree(CONTENT)
 
     for item in post_paths():
@@ -279,7 +288,7 @@ def main() -> None:
         if not meta["title"]:
             fail(f"{source} has no title")
 
-        cover_note = "-"
+        cover_note, cover = "-", None
         relative_cover = cover_source(html_path, site_url)
         if relative_cover is None:
             warnings.append(f"{slug}: no local cover image, publishing without one")
@@ -287,20 +296,19 @@ def main() -> None:
             cover_src = SITE / relative_cover
             if not cover_src.exists():
                 warnings.append(f"{slug}: cover {relative_cover} missing from _site, skipping")
-            elif args.check:
-                cover_note = f"{cover_src.stat().st_size // 1024}K src"
             else:
                 out_dir.mkdir(parents=True, exist_ok=True)
-                size = build_cover(cover_src, out_dir / "cover.jpg")
+                cover = out_dir / "cover.jpg"
+                size = build_cover(cover_src, cover)
+                # Relative to contentDir, where sequoia's resolveImagePath finds it.
                 meta["image"] = f"{slug}/cover.jpg"
                 cover_note = f"{size // 1024}K"
 
-        if not args.check:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            document = out_dir / "index.md"
-            document.write_text(render_document(meta, body), encoding="utf-8")
-            # Key it the way sequoia keys its state: relative to the config directory.
-            generated[str(document.relative_to(ROOT))] = document
+        out_dir.mkdir(parents=True, exist_ok=True)
+        document = out_dir / "index.md"
+        document.write_text(render_document(meta, body), encoding="utf-8")
+        # Key it the way sequoia keys its state: relative to the config directory.
+        generated[str(document.relative_to(ROOT))] = (document, cover)
 
         rows.append((slug, len(body), cover_note))
 
@@ -310,8 +318,7 @@ def main() -> None:
         print(f"{marker} {slug:<{width}}  {length:>6} chars  cover {cover}")
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
-    verb = "would write" if args.check else "wrote"
-    print(f"\n{verb} {len(rows)} documents to {CONTENT.relative_to(ROOT)}"
+    print(f"\nwrote {len(rows)} documents to {CONTENT.relative_to(ROOT)}"
           f" ({len(at_uris)} already published)")
 
     if args.verify:
