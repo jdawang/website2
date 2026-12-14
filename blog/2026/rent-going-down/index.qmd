@@ -668,6 +668,7 @@ The chart leaves out larger apartment buildings. Their occupancy dates only star
 ```{r}
 #| label: fig-infill
 #| fig-cap: "Small-scale homes finished in Downtown and mature neighbourhoods, by type"
+#| fig-alt: "Stacked bar chart of small-scale infill homes granted occupancy in Downtown and mature neighbourhoods each year, split by project type. Totals rise from 859 in 2023 to 1,162 in 2024, 1,479 in 2025 and 2,803 in 2026. Duplex to fourplex homes made up most of 2023's total, while fiveplex to eightplex homes grew to about 1,800 in 2026, nearly two thirds of that year's total. Single detached, backyard house and 9+ row house make up smaller shares in every year."
 #| fig-width: 9
 #| fig-height: 6
 ggplot(occupied) +
@@ -717,6 +718,7 @@ Edmonton's housing policy is making homes more affordable, from small units to b
 ```{r}
 #| label: fig-city-market
 #| fig-cap: "Vacancy and real rent change, City of Edmonton"
+#| fig-alt: "Two stacked line charts from 2019 to 2026, each with lines for all units and for homes with three or more bedrooms, and dashed lines marking when the new zoning bylaw took effect (early 2024 survey year) and when the first wave of RS zone infill arrived (2026 survey year). Top: the vacancy rate for all units was 5.1% in 2019, peaked around 7% in 2020 and 2021, fell to 2.5% in 2023, then climbed to 5.1% in 2026, back inside CMHC's balanced range of 3.5% to 6%. Three-bedroom vacancy fell from about 4% to 1.4% in 2023, then rose to 4.3% in 2026. Bottom: inflation-adjusted same-sample rent change was negative from 2019 to 2022, jumped to about +4% in 2023 and 2024, eased to about +2% in 2025, and fell to about −3% in 2026 for both groups."
 #| fig-width: 9
 #| fig-height: 8
 market_from <- 2019
@@ -839,6 +841,7 @@ Even though these averages include brand-new buildings, which rent for more, eve
 ```{r}
 #| label: fig-rents
 #| fig-cap: "Average monthly rent after inflation, City of Edmonton"
+#| fig-alt: "Line chart of average October monthly rent in 2023 dollars from 2019 to 2026 for all units, two-bedroom and three-or-more-bedroom homes, with dashed lines marking the new zoning bylaw and the arrival of the first wave of RS zone infill. All three lines fall to a low in 2022, rise through 2025, then dip in 2026. All units went from about $1,400 in 2025 to about $1,380 in 2026, two bedrooms from about $1,510 to about $1,490, and three or more bedrooms from about $1,710 to about $1,690."
 #| fig-width: 9
 #| fig-height: 5.5
 rents %>%
@@ -921,6 +924,7 @@ Every year since `r min(pull(scatter, year))` with vacancy above 5% has seen ren
 ```{r}
 #| label: fig-vacancy-scatter
 #| fig-cap: "Rent change against the vacancy rate, City of Edmonton"
+#| fig-alt: "Scatter plot of inflation-adjusted annual rent change against the vacancy rate, one point per year, with a downward-sloping trend line. Years with vacancy under about 2.5% mostly saw rents rise, some by 8% to 13%, while every year with vacancy above 5% saw rents fall. Highlighted points show 2023 at 2.5% vacancy and about +4% rent change, 2024 at 2.9% and about +4%, 2025 at 3.8% and about +2%, and 2026 at 5.1% and about −3%."
 highlight <- type_colours[["Fiveplex to Eightplex"]]
 # Label positions are set by hand: 2023 and 2024 sit close together
 recent <- scatter %>%
@@ -970,7 +974,7 @@ ggplot(scatter, aes(x = vacancy, y = value)) +
 Some critics argue that new homes are too expensive to help affordability.
 This ignores that the new three-bedroom infill rowhomes routinely rent for around \$2,000, within reach of a middle-class family.
 
-![A rowhome ad in Glenwood](glenwood.png){#fig-glenwood-ad width=75%}
+![A rowhome ad in Glenwood](glenwood.png){#fig-glenwood-ad width=75% fig-alt="Screenshot of a rental listing photo showing a bright, newly built open-plan living room and kitchen with white cabinets, a quartz island with three stools, and wood-look floors. The listing reads: 3 Beds 2.5 Baths, Townhouse, $1,900 / Month."}
 
 Even if the new rowhomes were expensive, we should not judge Edmonton's housing policy on whether new homes, which represent a small proportion of the housing stock, are affordable themselves (even though they are).
 Instead, we should judge Edmonton's housing policy on its outcomes for the entire housing market.
@@ -992,6 +996,7 @@ This shows that the new supply has helped the bottom of the market the most, and
 ```{r}
 #| label: fig-quartiles-change
 #| fig-cap: "Apartment vacancy rate by rent quartile, City of Edmonton, last two years"
+#| fig-alt: "Grouped bar chart of October apartment vacancy rates by rent quartile for 2025 and 2026. Lowest-rent quartile (Q1): 3.1% to 6.0%. Q2: 2.8% to 4.4%. Q3: 3.3% to 5.0%. Highest-rent quartile (Q4): 6.6% to 5.6%. In 2026 the lowest-rent quartile has the highest vacancy, and the highest-rent quartile is the only one where vacancy fell."
 #| fig-width: 9
 #| fig-height: 5.5
 quartiles %>%
@@ -1136,6 +1141,7 @@ That's a moving chain: renters moved up into newer buildings and left vacancies 
 ```{r}
 #| label: fig-vacancy-age-cma
 #| fig-cap: "Apartment vacancy rate by when the building was built, Edmonton region, last two years"
+#| fig-alt: "Grouped bar chart of October apartment vacancy rates in the Edmonton region by year of construction, for 2025 and 2026. Built 1960 to 1974: 2.9% to 4.6%, a statistically significant increase. 1975 to 1989: 2.5% to 4.5%, significant. 1990 to 2004: 2.8% to 3.5%. 2005 to 2014: 3.4% to 4.5%, significant. 2015 or later: 6.3% to 6.1%, the highest rate both years and the only group where vacancy dipped."
 #| fig-width: 9
 #| fig-height: 5.5
 age_cma %>%
@@ -1275,6 +1281,7 @@ But on every measure, rents still fell after inflation in `r survey_end`.
 ```{r}
 #| label: fig-rent-measures
 #| fig-cap: "Vacancy and rent change, three ways, City of Edmonton"
+#| fig-alt: "Two stacked line charts from 2019 to 2026 for all units and for homes with three or more bedrooms. Top: the same vacancy rate chart as earlier, falling to 2.5% in 2023 and rising to 5.1% in 2026. Bottom: inflation-adjusted rent change measured three ways: same-sample (solid), average rent (dashed) and median rent (dotted), the last two including new buildings. All measures move together: negative from 2019 to 2022, rising to a peak in 2024 and falling below zero in 2026. Counting new buildings makes the 2024 peak higher (about +6% to +7% versus +4%) and the 2026 drop smaller (about −1% to −2% versus −3%)."
 #| fig-width: 9
 #| fig-height: 8.5
 rent_lim <- max(abs(pull(rent_measures, value))) * 1.1
