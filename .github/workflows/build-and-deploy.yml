@@ -10,13 +10,15 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a main run: it could be killed between creating standard.site records
+  # and saving the publish state. Main runs queue instead.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write  # push the publish state to the sequoia-state branch
       deployments: write
     steps:
       - name: Checkout repo
@@ -26,12 +28,64 @@ jobs:
         uses: quarto-dev/quarto-actions/setup@v2
         with:
           version: "1.10.19"
-      
+
       - name: Render website
         uses: quarto-dev/quarto-actions/render@v2
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+
       - name: Install sequoia
         run: npm i -g sequoia-cli@0.5.8
+
+      # .sequoia-state.json is not in main: it lives on the unprotected sequoia-state
+      # branch, which only the publish steps below write to.
+      - name: Fetch publish state
+        run: |
+          git fetch --depth=1 origin sequoia-state:refs/remotes/origin/sequoia-state
+          git show origin/sequoia-state:.sequoia-state.json > .sequoia-state.json
+
+      - name: Report what merging will publish
+        if: github.ref != 'refs/heads/main'
+        run: uv run --script _sequoia/build_documents.py --report
+
+      # Publishes from the same _site that is deployed below, so the records always match
+      # the live site. The second pass is a no-op unless the first created a record: sequoia
+      # rewrites a new post's front matter with js-yaml, so it is republished in the
+      # script's own layout to leave a matching hash in state.
+      - name: Publish to standard.site
+        id: publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          ATP_IDENTIFIER: ${{ secrets.ATP_IDENTIFIER }}
+          ATP_APP_PASSWORD: ${{ secrets.ATP_APP_PASSWORD }}
+        run: |
+          uv run --script _sequoia/build_documents.py --reconcile
+          sequoia publish
+          uv run --script _sequoia/build_documents.py
+          sequoia publish
+
+      # always(): sequoia still saves state for the posts that succeeded when others fail,
+      # and those records must not be forgotten.
+      - name: Save publish state
+        if: always() && github.ref == 'refs/heads/main' && steps.publish.outcome != 'skipped'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/sequoia-state" origin/sequoia-state
+          cp .sequoia-state.json "$RUNNER_TEMP/sequoia-state/.sequoia-state.json"
+          cd "$RUNNER_TEMP/sequoia-state"
+          if git diff --quiet; then
+            echo "publish state unchanged"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -qam "publish state for ${GITHUB_SHA}"
+          git push origin HEAD:refs/heads/sequoia-state
+
+      # sequoia publish exits 0 even when posts fail, so check the result before deploying.
+      - name: Verify standard.site publish
+        if: github.ref == 'refs/heads/main'
+        run: uv run --script _sequoia/build_documents.py --verify
 
       # Preview deploys are public, so they must not claim to be the canonical home of
       # a document record. Dry run keeps the step exercised on every PR all the same.
@@ -50,13 +104,3 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy _site --project-name=jacobdawang
           gitHubToken: ${{ secrets.GITHUB_TOKEN }}
-
-      # Runs last on purpose: publishing is manual and local, so this only reports
-      # whether it was done, and a stale publish state must not cost you the preview
-      # deploy you were about to review. Needs no credentials - it just re-hashes the
-      # generated documents and compares against the committed .sequoia-state.json.
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
-
-      - name: Verify standard.site publish is up to date
-        run: uv run --script _sequoia/build_documents.py --verify

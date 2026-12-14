@@ -13,9 +13,14 @@ the *rendered* HTML. The text goes in the ``textContent`` front-matter field
 (``textContentField`` in sequoia.json), which sequoia publishes verbatim; a markdown body
 would go through remark, which escapes ``_`` and eats HTML- and LaTeX-looking text.
 
-Run after ``quarto render`` and before ``sequoia publish``:
+Publishing happens in CI, on pushes to main, from the same ``_site`` that is deployed
+(see .github/workflows/build-and-deploy.yml). ``.sequoia-state.json`` is not in main: CI
+fetches it from, and saves it back to, the ``sequoia-state`` branch. The steps are:
 
-    uv run --script _sequoia/build_documents.py
+    uv run --script _sequoia/build_documents.py --reconcile   # main, before publishing
+    sequoia publish
+    uv run --script _sequoia/build_documents.py --verify      # main, before deploying
+    uv run --script _sequoia/build_documents.py --report      # PRs: what merging publishes
 """
 
 from __future__ import annotations
@@ -29,6 +34,9 @@ import json
 import re
 import shutil
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from io import BytesIO
 from pathlib import Path
 
@@ -45,6 +53,12 @@ SEQUOIA_CONFIG = ROOT / "sequoia.json"
 # multi-megabyte originals, so downscale into this budget.
 COVER_MAX_BYTES = 900_000
 COVER_MAX_WIDTH = 1200
+
+PLC_DIRECTORY = "https://plc.directory"
+DOCUMENT_COLLECTION = "site.standard.document"
+# Written in place of a real hash when --reconcile restores a lost state entry: it can never
+# match, so sequoia sees the post as changed and *updates* the existing record.
+RECONCILED_HASH = "reconciled-from-pds"
 
 # Non-greedy: Quarto emits exactly one <main> and never nests it, so stopping at the
 # first </main> is correct and avoids swallowing anything that follows.
@@ -159,11 +173,11 @@ def build_cover(src: Path, dest: Path) -> int:
 def render_document(meta: dict, text: str) -> str:
     """Serialize the sidecar. JSON strings are valid YAML double-quoted scalars.
 
-    ``atUri`` must be carried forward: sequoia creates a new record for any document
-    without one, so dropping it would duplicate every post. When sequoia does create a
-    record it rewrites the whole front matter with js-yaml, which this layout cannot
-    match byte for byte, so a newly created post needs one more build + publish pass
-    before its stored hash matches what this script generates.
+    ``atUri`` must be carried forward: sequoia decides update-vs-create from it, so
+    dropping it would duplicate every post. When sequoia does create a record it
+    rewrites the whole front matter with js-yaml, which this layout cannot match byte
+    for byte, so a newly created post needs one more build + publish pass before its
+    stored hash matches what this script generates. CI always runs that second pass.
     """
     lines = ["---"]
     for key in ("title", "date", "description"):
@@ -193,6 +207,95 @@ def load_at_uris() -> dict[str, str]:
     }
 
 
+def fetch_json(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": "sequoia-adapter"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        fail(f"cannot fetch {url}: {exc}")
+
+
+def published_records(publication_uri: str) -> dict[str, str]:
+    """Record path -> AT URI for every document of this publication on the PDS.
+
+    Uses the public com.atproto.repo.listRecords, so it needs no credentials.
+    """
+    did = publication_uri.removeprefix("at://").split("/", 1)[0]
+    if not did.startswith("did:plc:"):
+        fail(f"cannot resolve {did}: only did:plc is supported")
+    services = fetch_json(f"{PLC_DIRECTORY}/{did}").get("service", [])
+    pds = next(
+        (s["serviceEndpoint"] for s in services if s.get("id") == "#atproto_pds"), None
+    )
+    if pds is None:
+        fail(f"no #atproto_pds service in the DID document of {did}")
+
+    records: dict[str, str] = {}
+    cursor = None
+    while True:
+        params = {"repo": did, "collection": DOCUMENT_COLLECTION, "limit": 100}
+        if cursor:
+            params["cursor"] = cursor
+        page = fetch_json(
+            f"{pds.rstrip('/')}/xrpc/com.atproto.repo.listRecords?"
+            + urllib.parse.urlencode(params)
+        )
+        for record in page.get("records", []):
+            value = record.get("value", {})
+            path = value.get("path")
+            if value.get("site") != publication_uri or not path:
+                continue
+            if path in records:
+                print(
+                    f"warning: duplicate records for {path}: {records[path]} and "
+                    f"{record['uri']} - delete one",
+                    file=sys.stderr,
+                )
+                continue
+            records[path] = record["uri"]
+        cursor = page.get("cursor")
+        if not cursor or not page.get("records"):
+            return records
+
+
+def reconcile_state(slugs: list[str], publication_uri: str) -> None:
+    """Restore state entries for posts that have a record on the PDS but none in state.
+
+    Sequoia *creates* a record for any post missing from state, whatever its front
+    matter says, so a lost state entry (a run killed between creating a record and
+    saving state, say) would otherwise produce a duplicate on the next publish. With
+    the entry restored under a hash that cannot match, sequoia updates instead.
+    """
+    state = json.loads(STATE.read_text()) if STATE.exists() else {"posts": {}}
+    posts = state.setdefault("posts", {})
+    known = {entry.get("slug") for entry in posts.values()}
+    records = published_records(publication_uri)
+
+    restored = 0
+    for slug in slugs:
+        uri = records.get(f"/{slug}/")
+        if slug in known or uri is None:
+            continue
+        key = str((CONTENT / slug / "index.md").relative_to(ROOT))
+        posts[key] = {
+            "contentHash": RECONCILED_HASH,
+            "atUri": uri,
+            "lastPublished": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "slug": slug,
+        }
+        restored += 1
+        print(f"reconcile: restored lost state entry for {slug} -> {uri}")
+
+    if restored:
+        # Same serialization as sequoia's saveState: JSON.stringify(state, null, 2).
+        STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+    print(
+        f"reconcile: {len(records)} records on the PDS, "
+        f"{restored} missing state entr{'y' if restored == 1 else 'ies'} restored"
+    )
+
+
 def content_hash(document: Path, cover: Path | None) -> str:
     """Sequoia's getContentHash (0.5.8): SHA-256 over the file, then the base64 cover."""
     digest = hashlib.sha256(document.read_bytes())
@@ -201,18 +304,24 @@ def content_hash(document: Path, cover: Path | None) -> str:
     return digest.hexdigest()
 
 
-def verify_publish_state(generated: dict[str, tuple[Path, Path | None]]) -> int:
-    """Check the freshly generated documents against the committed publish state.
+def verify_publish_state(
+    generated: dict[str, tuple[Path, Path | None]], strict: bool
+) -> int:
+    """Check the freshly generated documents against the publish state.
 
     This mirrors sequoia's own create/update/skip decision without needing
     credentials: it hashes each document the way `getContentHash` does and compares
-    against `.sequoia-state.json`. Anything that does not line up means
-    `sequoia publish` has not been run for this content, and the deploy would ship a
-    post with no document link tag (or a stale record).
+    against `.sequoia-state.json`. On main (``strict``) this runs right after the
+    publish step, and anything that does not line up means that step did not publish
+    everything: `sequoia publish` exits 0 even when posts fail. On a PR it is just a
+    preview of what merging will publish.
     """
     if not STATE.exists():
-        print(f"error: {STATE.name} is missing - run `sequoia publish`", file=sys.stderr)
-        return 1
+        print(
+            f"error: {STATE.name} is missing - fetch it from the sequoia-state branch",
+            file=sys.stderr,
+        )
+        return 1 if strict else 0
 
     state = json.loads(STATE.read_text()).get("posts", {})
     unpublished, changed = [], []
@@ -232,14 +341,18 @@ def verify_publish_state(generated: dict[str, tuple[Path, Path | None]]) -> int:
         print(f"stale entry (post renamed): {rel}", file=sys.stderr)
 
     problems = len(unpublished) + len(changed) + len(stale)
+    if problems and not strict:
+        print(
+            f"\n{problems} document(s) will be published when this is merged to main.",
+            file=sys.stderr,
+        )
+        return 0
     if problems:
         print(
-            f"\n{problems} document(s) out of sync with the published records.\n"
-            "Run, then commit .sequoia-state.json:\n"
-            "    quarto render\n"
-            "    uv run --script _sequoia/build_documents.py\n"
-            "    sequoia publish\n"
-            "If that publish created any new record, run the last two commands once more.",
+            f"\n{problems} document(s) out of sync with the published records after the\n"
+            "publish step. Look in its log for 'Errors:' or a cover over 1MB, then re-run\n"
+            "the latest main run. A stale entry means a post was renamed or removed:\n"
+            "delete its record and its entry on the sequoia-state branch.",
             file=sys.stderr,
         )
         return 1
@@ -250,14 +363,30 @@ def verify_publish_state(generated: dict[str, tuple[Path, Path | None]]) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--verify",
         action="store_true",
         help="write, then fail if any document is unpublished or changed since publish",
     )
+    mode.add_argument(
+        "--report",
+        action="store_true",
+        help="write, then list what is unpublished or changed, without failing",
+    )
+    parser.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="first restore state entries for posts already on the PDS (run before publish)",
+    )
     args = parser.parse_args()
 
-    site_url = json.loads(SEQUOIA_CONFIG.read_text())["siteUrl"]
+    config = json.loads(SEQUOIA_CONFIG.read_text())
+    site_url = config["siteUrl"]
+    # "/blog/2026/q3-building-permits/index.html" -> "blog/2026/q3-building-permits"
+    slugs = [item.strip("/").rsplit("/", 1)[0] for item in post_paths()]
+    if args.reconcile:
+        reconcile_state(slugs, config["publicationUri"])
     at_uris = load_at_uris()
     warnings: list[str] = []
     rows: list[tuple[str, int, str]] = []
@@ -266,9 +395,7 @@ def main() -> None:
     if CONTENT.exists():
         shutil.rmtree(CONTENT)
 
-    for item in post_paths():
-        # "/blog/2026/q3-building-permits/index.html" -> "blog/2026/q3-building-permits"
-        slug = item.strip("/").rsplit("/", 1)[0]
+    for slug in slugs:
         html_path = SITE / f"{slug}/index.html"
         if not html_path.exists():
             fail(f"{html_path} missing - is _site stale?")
@@ -321,8 +448,8 @@ def main() -> None:
     print(f"\nwrote {len(rows)} documents to {CONTENT.relative_to(ROOT)}"
           f" ({len(at_uris)} already published)")
 
-    if args.verify:
-        sys.exit(verify_publish_state(generated))
+    if args.verify or args.report:
+        sys.exit(verify_publish_state(generated, strict=args.verify))
 
 
 if __name__ == "__main__":
