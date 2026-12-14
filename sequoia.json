@@ -12,5 +12,6 @@
     "coverImage": "image",
     "tags": "categories"
   },
-  "publishContent": true
+  "publishContent": true,
+  "textContentField": "textContent"
 }

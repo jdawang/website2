@@ -880,7 +880,7 @@ rents %>%
   scale_x_continuous(breaks = seq(rent_from, survey_end, by = 2)) +
   scale_y_continuous(labels = scales::label_dollar()) +
   labs(
-    title = "Rents turned down this year, even counting pricey new buildings",
+    title = "Rents went down this year, even counting new buildings",
     subtitle = str_glue(
       "Average October monthly rent in {first_year} dollars. Includes homes new to the survey"
     ),
@@ -1160,7 +1160,7 @@ age_cma %>%
     expand = expansion(c(0, 0.1))
   ) +
   labs(
-    title = "This year, vacancy rose in older buildings, not the newest",
+    title = "Vacancy rose in older buildings, not the newest",
     subtitle = "October apartment vacancy rate by year of construction. ↑ marks a statistically significant increase",
     x = "Year built",
     y = "Vacancy rate",
