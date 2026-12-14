@@ -185,50 +185,66 @@ source front matter, the text as plaintext from the rendered HTML in `_site`, an
 Quarto chose (`og:image`). That generated tree is what `contentDir` in `sequoia.json`
 points at.
 
-Publish manually after rendering — it needs PDS credentials, so CI never does it:
+**CI publishes, on every push to `main`**, in the same job that deploys, between render and
+deploy (`.github/workflows/build-and-deploy.yml`). So the records always describe exactly the
+`_site` that went live. Nothing is published from a PR or from your machine; merging is publishing.
 
-```bash
-quarto render
-uv run --script _sequoia/build_documents.py
-sequoia publish --dry-run
-sequoia publish
-# only if that publish *created* a record (a new post): one more pass, see below
-uv run --script _sequoia/build_documents.py && sequoia publish
-git add .sequoia-state.json && git commit     # see below
+```
+render → fetch state → [PR]   build_documents.py --report      (what merging will publish)
+                       [main] build_documents.py --reconcile → sequoia publish
+                              → build_documents.py → sequoia publish   (second pass, see below)
+                              → save state → build_documents.py --verify
+       → inject (real on main, --dry-run on PRs) → Cloudflare deploy
 ```
 
-- **`.sequoia-state.json` is committed on purpose.** `sequoia inject` builds its
-  slug-to-AT-URI map solely from that file and never hits the network, so committing it is
-  what lets the GitHub Action inject `<link rel="site.standard.document">` tags into
-  `_site` with no credentials. Re-commit it after every publish.
-- **CI only injects for real on `main`.** Preview deploys are public, and a preview URL
-  carrying the tag would claim to be the canonical home of a record whose `canonicalUrl`
-  points at the apex domain. PRs run `sequoia inject --dry-run` instead, keeping the step
-  exercised without making that claim. A post added in a PR but not yet published shows
-  up there under "Skipped (no match)" — that is the reminder to publish it.
-- **CI verifies that you remembered to publish.** The last step of every build runs
-  `build_documents.py --verify`, which re-hashes the generated documents and compares
-  them against the committed state, the same way sequoia decides create/update/skip
-  (SHA-256 of the file followed by the base64 of its cover, as `getContentHash` does in
-  0.5.8) — so it needs no credentials. It fails the build if a post was never published, was
-  edited since publishing, or was renamed and left a stale entry behind. It runs after
-  the Cloudflare deploy so a stale publish state never costs you the preview. Practical
-  consequence: **publish from the PR branch before merging**, not after.
+- **Credentials are repository secrets**: `ATP_IDENTIFIER` (handle or DID) and
+  `ATP_APP_PASSWORD` (a Bluesky app password used only by CI), under Settings → Secrets and
+  variables → Actions. They are set only on the publish step's `env:`. Sequoia reads them
+  ahead of any stored login. If they are missing, the main run fails before deploying.
+- **`.sequoia-state.json` lives on the `sequoia-state` branch, not in main** (it is gitignored
+  here, and main is protected). CI fetches it at the start of every run and, on main, commits it
+  back as `github-actions[bot]` whenever it changes. `sequoia inject` builds its slug-to-AT-URI
+  map solely from that file. It cannot be rebuilt with `sequoia sync`: sync hashes the *local*
+  files, so every post would look up to date and edits would never be pushed. For a local copy:
+  `git fetch origin sequoia-state && git show FETCH_HEAD:.sequoia-state.json > .sequoia-state.json`.
+- **A lost state entry would mean a duplicate record.** Sequoia *creates* a record for any post
+  without a state entry, whatever its front matter says. `--reconcile` guards against this: it
+  lists the publication's records from the PDS (public `listRecords`, no credentials needed) and
+  restores the entry for any post that has a record but no state, under a placeholder hash, so
+  sequoia updates it instead. `sequoia publish --dry-run` must never show a `+` line for an
+  existing post.
+- **`sequoia publish` exits 0 even when posts fail** (per-post errors, or a cover over 1 MB).
+  So the publish state is saved first (`if: always()`, to keep the records that did get
+  created), and then `--verify` re-hashes the documents the way `getContentHash` does (SHA-256
+  of the file, then the base64 of its cover) and fails the run before the deploy if anything is
+  unpublished, changed or stale.
+- **Main runs are never cancelled** (`cancel-in-progress` only applies to PRs), so a run can't be
+  killed between creating records and saving state.
+- **Recovery is re-running the job.** Each run publishes only what differs from the latest
+  state, so re-run the **latest** failed main run, or use Run workflow on main. A re-run uses its
+  original commit, so re-running an older run republishes older content.
+- **A stale entry** (a post renamed or removed) fails `--verify`. Delete the old record, then
+  remove its entry on the `sequoia-state` branch.
 - **Keep the CI sequoia pin in step with your local version.** The hash scheme is
   sequoia's, not ours: 0.5.8 started hashing the cover, which made every post look
-  changed and forced a full (update-only) republish. After upgrading, re-check
-  `getContentHash` and `verify_publish_state` agree, bump `sequoia-cli@` in
-  `.github/workflows/build-and-deploy.yml`, then republish.
+  changed and forced a full (update-only) republish. After upgrading, re-check that
+  `getContentHash` and `content_hash` in the script agree, then bump `sequoia-cli@` in the workflow.
 - **The adapter must carry `atUri` forward.** Sequoia decides create-vs-update from the
   content file's own front matter and writes the URI back there after creating a record.
   Since the sidecars are regenerated each run, the script re-reads those URIs out of
-  `.sequoia-state.json` and re-emits them. Break that and every publish creates duplicate
-  records — `sequoia publish --dry-run` must never show a `+` line for an existing post.
-- **A new post takes two publishes.** On create, sequoia rewrites the whole front matter
-  with js-yaml, which the script's layout does not reproduce byte for byte, so the hash it
-  stores won't match the next regeneration (`--verify` fails). Rebuilding and publishing
-  once more updates the record with the script's own layout; afterwards the dry run says
-  "All posts are up to date".
+  `.sequoia-state.json` and re-emits them. Break that and every publish creates duplicates.
+- **A new post takes two publishes, so CI always runs two passes.** On create, sequoia rewrites
+  the whole front matter with js-yaml, which the script's layout does not reproduce byte for
+  byte, so the stored hash won't match the next regeneration. The second pass updates the record
+  in the script's own layout. It is a no-op ("All posts are up to date") when nothing was created.
+- **CI only injects for real on `main`.** Preview deploys are public, and a preview URL
+  carrying the tag would claim to be the canonical home of a record whose `canonicalUrl`
+  points at the apex domain. PRs run `sequoia inject --dry-run` instead. On main, inject runs
+  after publish, so a new post has its tag in the same deploy.
+- **Publishing by hand is for emergencies only.** If you must: render, fetch the state as above,
+  `uv run --script _sequoia/build_documents.py --reconcile`, then `sequoia publish` twice
+  (rebuilding between). Then commit the updated `.sequoia-state.json` to the `sequoia-state`
+  branch at once. Otherwise CI's next run won't know about the records.
 - **The text goes in the `textContent` front-matter field**, not the body
   (`textContentField` in `sequoia.json`). Sequoia publishes that field verbatim, whereas a
   body goes through remark, which escapes `_`, drops HTML-looking text and strips LaTeX
