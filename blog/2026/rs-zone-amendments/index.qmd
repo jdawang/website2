@@ -1,6 +1,7 @@
 ---
 title: "Backtesting Edmonton's zoning rollback"
 date: "2026-12-20"
+date-modified: "2026-12-20"
 author: "Jacob Dawang"
 categories: [housing, edmonton, zoning]
 description: "Edmonton's proposed RS zone amendments bring back a rowhouse ban, unit caps and parking minimums. Applied to every backyard house and plex permitted since July 2020, they would have blocked nearly 6 in 10 of the homes."
@@ -795,6 +796,122 @@ stopifnot(
 ```
 
 ```{r}
+#| label: redesign
+#| include: false
+# What if every blocked permit were redesigned to the form the six-home cap
+# allows: a duplex (2 principal dwellings) plus suites and backyard houses,
+# capped at max_homes? The redesign is retested for site area (duplex, 2024 on)
+# and, unless check_parking is FALSE, parking under the same site floor.
+# Former RMH permits can't be redesigned this way (cap of 1).
+redesign_permits <- function(
+  tests,
+  max_homes_transit,
+  max_homes_other,
+  check_parking = TRUE
+) {
+  tests %>%
+    mutate(
+      homes_new = pmin(
+        units_added,
+        if_else(in_transit, max_homes_transit, max_homes_other)
+      ),
+      principal_new = pmin(homes_new, 2),
+      accessory_new = homes_new - principal_new,
+      parking_ok_new = !check_parking |
+        principal_new + accessory_new * accessory_rate <=
+          pmax(parking_site_min, parking_per_home * homes_new) + 1e-9,
+      site_ok_new = !(date_issued >= zbr_start &
+        !is.na(lot_size) &
+        principal_new == 2 &
+        lot_size < site_area_per_principal * principal_new),
+      homes_kept = case_when(
+        !not_allowed ~ units_added,
+        base == "Former RMH" ~ 0,
+        parking_ok_new & site_ok_new ~ homes_new,
+        .default = 0
+      )
+    )
+}
+
+tests_since_oop <- tests %>%
+  st_drop_geometry() %>%
+  filter(period != period_levels[1])
+redesign_levels <- c(
+  "Not built - all homes lost",
+  "Six homes, parking minimums ignored",
+  "Six homes, parking minimums applied",
+  "Redesigned to the maximum parking would allow"
+)
+redesign_scenarios <- list(
+  tests_since_oop %>% mutate(homes_kept = if_else(not_allowed, 0, units_added)),
+  redesign_permits(tests_since_oop, 6, 6, check_parking = FALSE),
+  redesign_permits(tests_since_oop, 6, 6),
+  redesign_permits(tests_since_oop, 6, 4)
+) %>%
+  set_names(redesign_levels) %>%
+  map(function(d) {
+    by_period <- d %>%
+      summarize(
+        homes = sum(units_added),
+        allowed = sum(homes_kept),
+        .by = period
+      ) %>%
+      arrange(period) %>%
+      mutate(period = as.character(period))
+    bind_rows(
+      by_period,
+      by_period %>%
+        summarize(
+          period = since_oop,
+          homes = sum(homes),
+          allowed = sum(allowed)
+        )
+    )
+  }) %>%
+  list_rbind(names_to = "scenario") %>%
+  mutate(
+    scenario = fct(scenario, levels = redesign_levels),
+    lost = homes - allowed,
+    lost_share = lost / homes
+  )
+# Totals since July 2020 unless another period is given
+redesign_pick <- function(s, column, p = since_oop) {
+  redesign_scenarios %>%
+    filter(scenario == s, period == p) %>%
+    pull({{ column }})
+}
+
+blocked_since_oop <- tests_since_oop %>% filter(not_allowed)
+blocked_over_six <- blocked_since_oop %>%
+  summarize(permits = sum(units_added > 6), share = permits / n())
+blocked_outside_transit <- blocked_since_oop %>%
+  summarize(
+    homes = sum(units_added[!in_transit]),
+    share = homes / sum(units_added)
+  )
+
+stopifnot(
+  redesign_pick(redesign_levels[1], lost) == results_pick(since_oop, lost),
+  # "No blocked permit is in the former RMH areas"
+  !any(blocked_since_oop$base == "Former RMH"),
+  # "Most blocked permits have seven or eight homes"
+  blocked_over_six$share > 0.5,
+  # "Most blocked homes are outside transit areas"
+  blocked_outside_transit$share > 0.5,
+  # "Parking undoes most of what redesigning to six would save"
+  redesign_pick(redesign_levels[3], lost) >
+    (redesign_pick(redesign_levels[1], lost) +
+      redesign_pick(redesign_levels[2], lost)) /
+      2,
+  # The scenarios are ordered from most to least lost, after the main result
+  redesign_pick(redesign_levels[3], lost) >
+    redesign_pick(redesign_levels[4], lost),
+  redesign_pick(redesign_levels[4], lost) >
+    redesign_pick(redesign_levels[2], lost)
+)
+```
+
+```{r}
 #| label: plot-helpers
 #| include: false
 # Permits are shown under the first test they fail, as in the waterfalls.
@@ -1014,7 +1131,7 @@ In this post, I summarize the changes, map out the complexity of the new regulat
 -   Parking minimums alone would do most of the damage. Even without the rowhouse ban, the unit cap or the site area rules, `r scales::comma(parking_alone$lost)` homes permitted since July 2020 (`r pct(parking_alone$share)`) would have failed the parking requirements.
 
 A "lost" home here is one that couldn't have been built *as permitted*, not necessarily one that would never exist: some builders would have redesigned, or built elsewhere.
-That's why this post also tests every combination of the rules (see @sec-sensitivity), to show how much of the headline depends on any one of them being designed around or dropped.
+That's why this post also tests every combination of the rules (see @sec-sensitivity), to show how much of the headline depends on any one of them being designed around or dropped, and what happens if every blocked project had been redesigned to fit the six-home cap (see @sec-redesign).
 
 
 ## What the amendments change
@@ -1686,6 +1803,66 @@ ggplot() +
     panel.grid.minor = element_blank(),
     legend.position = "bottom"
   )
+```
+
+### What if builders built within the unit cap? {#sec-redesign}
+
+Outside the former RMH areas, every RS lot can still hold six homes: a duplex or semi-detached house, each half with a suite and a backyard house.
+What if every blocked project had been redesigned this way, keeping up to six of its homes?
+
+::: {.callout-important}
+
+While some homes could be redesigned to a lower unit count, it's likely that most would fail viability and never get built at all as we assumed previously. This is supported by a [study done by middl](https://pub-edmonton.escribemeetings.com/filestream.ashx?DocumentId=288218) for the City of Edmonton this year, where they evaluated the effects of a 6 unit cap under better rental conditions than we currently have.
+
+:::
+
+
+@tbl-redesign shows the three scenarios along with their cost in terms of number of homes lost. Most blocked permits have seven or eight homes, so on paper a redesign to six costs them only one or two homes each.
+If we ignore parking requirements, the rollback would cost `r scales::comma(redesign_pick(redesign_levels[2], lost))` homes since July 2020 (`r pct(redesign_pick(redesign_levels[2], lost_share))`) instead of `r scales::comma(redesign_pick(redesign_levels[1], lost))`.
+
+But parking does matter.
+Outside transit areas, suites and backyard houses each need a parking spot, so a six-home redesign needs six parking spots, more than the four I assume a site can fit.
+Most blocked homes are outside transit areas, where a redesign to six still fails, so `r scales::comma(redesign_pick(redesign_levels[3], lost))` homes would still be lost.
+
+The best a builder could do outside transit areas is four homes on with four parking spots.
+Building six homes near transit and four everywhere else still loses `r scales::comma(redesign_pick(redesign_levels[4], lost))` homes since July 2020.
+That assumes a six-home project fits, and is viable, on a lot that was meant for eight rowhouses, so it is a best case, and I would say unrealistic scenario.
+
+```{r}
+#| label: tbl-redesign
+#| tbl-cap: "Homes lost since July 2020 if blocked projects were redesigned to fit the six-home cap and parking requirements"
+# Same layout as tbl-results, one row group per scenario. The main result is
+# left out: it is tbl-results.
+redesign_scenarios %>%
+  filter(scenario != redesign_levels[1], period != since_oop) %>%
+  mutate(scenario = fct_drop(scenario)) %>%
+  select(scenario, period, homes, lost, lost_share) %>%
+  gt(rowname_col = "period", groupname_col = "scenario") %>%
+  cols_label(
+    homes = "Homes",
+    lost = "Lost",
+    lost_share = "Share lost"
+  ) %>%
+  fmt_integer(c(homes, lost)) %>%
+  fmt_percent(lost_share, decimals = 1) %>%
+  # Both calls share an id so they render as one row per group. The share is
+  # the group's total lost over total homes: pick() sees the group's rows.
+  summary_rows(
+    columns = c(homes, lost),
+    fns = list(total = "July 2020 on" ~ sum(.)),
+    fmt = ~ fmt_integer(.)
+  ) %>%
+  summary_rows(
+    columns = lost_share,
+    fns = list(total = "July 2020 on" ~ sum(pick(lost)) / sum(pick(homes))),
+    fmt = ~ fmt_percent(., decimals = 1)
+  ) %>%
+  tab_header(
+    "Redesigning blocked projects still costs thousands of homes"
+  ) %>%
+  tab_stubhead("Scenario / Period") %>%
+  opt_stylize_jd(mode = "light") %>%
+  finalize_gt(source = CAPTION_COE)
 ```
 
 ### Checking the parking assumption against pre-2020 permits {#sec-parking-check}
