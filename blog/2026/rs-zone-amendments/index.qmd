@@ -1,0 +1,1748 @@
+---
+title: "Backtesting Edmonton's zoning rollback"
+date: "2026-12-20"
+author: "Jacob Dawang"
+categories: [housing, edmonton, zoning]
+description: "Edmonton's proposed RS zone amendments bring back a rowhouse ban, unit caps and parking minimums. Applied to every backyard house and plex permitted since July 2020, they would have blocked nearly 6 in 10 of the homes."
+link-external-newwindow: true
+link-external-icon: false
+execute:
+  cache: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(sf)
+library(gt)
+library(here)
+library(jdawangHelpers)
+
+options(
+  cancensus.api_key = Sys.getenv("CM_API_KEY"),
+  cancensus.cache_path = Sys.getenv("CM_CACHE_PATH"),
+  tongfen.cache_path = Sys.getenv("TONGFEN_CACHE_PATH"),
+  nextzen_API_key = Sys.getenv("NEXTZEN_API_KEY")
+)
+
+crs_metric <- 3776 # NAD83 / Alberta 3TM, metres
+permits_as_of <- as.Date("2026-12-05") # newest cached permit snapshot
+permit_types <- c(
+  "Backyard House",
+  "Duplex to Fourplex",
+  "Fiveplex to Eightplex"
+)
+data_dir <- here("../../../data")
+bp_cache <- path.expand(Sys.getenv("EDMONTON_BP_CACHE_PATH"))
+
+open_option_parking <- as.Date("2020-07-02") # parking minimums removed city-wide
+zbr_start <- as.Date("2024-01-01") # Zoning Bylaw 20001 in effect
+# Permits before open option parking were legal under the old parking minimums,
+# so they test the parking assumption
+backtest_start <- as.Date("2015-01-01")
+period_levels <- c("Check: 2015 to June 2020", "July 2020 to 2023", "2024 on")
+
+# Assumed parking supply for the "would it be allowed" test: at least 4 spaces
+# per site, or 0.48 per new home if that is more (it never is, at 8 homes or
+# fewer). 0.48 is from City staff's study of parking provision (https://pub-edmonton.escribemeetings.com/filestream.ashx?DocumentId=312808).
+# A flat 0.48 per home fails ~98% of January 2015 to July 2020 permits, which
+# had to meet minimums, so a site-level floor is used instead (1.2% of homes fail).
+parking_site_min <- 4
+parking_per_home <- 0.48
+parking_text <- str_glue(
+  "at least {parking_site_min} spaces per site ({parking_per_home} per home above that)"
+)
+
+# Minimum site area per principal dwelling for duplex, row and multi-unit
+# housing (proposed Table 4.1, s. 4.1.3). A rowhouse with a suite is two homes
+# on one principal dwelling.
+site_area_per_principal <- 150 # m2
+```
+
+```{r}
+#| label: load-layers
+#| include: false
+# Saved by _get_layers.R from the City's "Proposed RS Zone Amendments Reference Map"
+read_layer <- function(name) {
+  st_read(str_c("layers/", name, ".geojson"), quiet = TRUE)
+}
+appendix_i_rf3 <- read_layer("appendix_i_rf3")
+appendix_ii_mno <- read_layer("appendix_ii_mno")
+appendix_iii_rmh <- read_layer("appendix_iii_rmh")
+transit_avenues_150m <- read_layer("appendix_iv_transit_avenues_150m")
+# Zoning Bylaw 20001 s. 5.80 Appendix I parking maximum area (former Main Streets Overlay)
+parking_max_main_streets <- read_layer("parking_max_main_streets")
+# Current RS zoning polygons (Socrata fixa-tstc)
+rs_zoning <- read_layer("rs_zoning")
+```
+
+```{r}
+#| label: transit-stops
+#| include: false
+# Mass Transit Stations (s. 6.6.1): existing LRT stops plus stops under construction.
+# The four Metro Line extension stops north of Blatchford aren't under construction.
+future_stops <- read_sf(
+  here(data_dir, "future_lrt_stops.geojson"),
+  quiet = TRUE
+) %>%
+  filter(
+    !(stop_name %in%
+      c(
+        "Castle Downs Station",
+        "145 Ave Station",
+        "137 Ave Station",
+        "132 Ave Station"
+      ))
+  )
+lrt_stops <- load_edmonton_transit_stops(
+  gtfs_path = here(data_dir, "ca-alberta-edmonton-transit-system-gtfs-714.zip"),
+  service_date = as.Date("2023-11-09"),
+  future_stops = future_stops,
+  crs = crs_metric
+)
+# make_transit_buffers() returns ring boundaries for maps; the regulation needs
+# the filled 600 m area, so buffer directly.
+lrt_600m <- lrt_stops %>% st_buffer(600) %>% st_union()
+
+# LRT lines in the official GTFS route colours, existing and under construction.
+# Reused from the infill dashboard build (GTFS shapes plus OpenStreetMap
+# alignments), which validates that every future stop sits on a mapped line.
+lrt_lines <- read_sf(
+  here(data_dir, "..", "projects", "infill-dashboard", "lrt-lines.geojson"),
+  quiet = TRUE
+) %>%
+  st_transform(crs_metric) %>%
+  mutate(
+    line = fct(line, levels = c("Capital", "Metro", "Valley")),
+    kind = fct(
+      if_else(kind == "existing", "Existing", "Under construction"),
+      levels = c("Existing", "Under construction")
+    )
+  )
+lrt_colours <- lrt_lines %>%
+  st_drop_geometry() %>%
+  distinct(line, colour) %>%
+  deframe()
+
+# Layers and scales that draw the LRT as coloured lines with stops, plus a
+# legend. Draws only what falls in `bbox` when one is given.
+lrt_guides <- function(bbox = NULL, stop_shape = 16, stop_size = 0.8) {
+  lines <- lrt_lines
+  stops <- lrt_stops
+  if (!is.null(bbox)) {
+    lines <- st_crop(lines, bbox)
+    stops <- st_crop(stops, bbox)
+  }
+  list(
+    geom_sf(
+      data = lines,
+      aes(colour = line, linetype = kind),
+      linewidth = 0.7,
+      key_glyph = "path"
+    ),
+    geom_sf(
+      data = stops,
+      shape = stop_shape,
+      size = stop_size,
+      colour = "black"
+    ),
+    scale_colour_manual(values = lrt_colours, name = "LRT line"),
+    scale_linetype_manual(
+      values = c("Existing" = "solid", "Under construction" = "22"),
+      name = "Status"
+    ),
+    guides(
+      colour = guide_legend(order = 3),
+      linetype = guide_legend(order = 4, override.aes = list(colour = "grey30"))
+    )
+  )
+}
+```
+
+```{r}
+#| label: classify
+#| include: false
+union_metric <- function(x) {
+  x %>%
+    st_transform(crs_metric) %>%
+    st_make_valid() %>%
+    st_union() %>%
+    st_make_valid()
+}
+overlap_m2 <- function(a, b) as.numeric(sum(st_area(st_intersection(a, b))))
+
+rs_union <- union_metric(rs_zoning)
+app_i <- union_metric(appendix_i_rf3)
+app_ii <- union_metric(appendix_ii_mno)
+app_iii <- union_metric(appendix_iii_rmh)
+# s. 6.6: within 600 m of a Mass Transit Station, within 150 m of a Transit
+# Avenue (App IV), or inside the s. 5.80 parking maximum (Main Streets) area
+transit_area <- c(
+  lrt_600m,
+  union_metric(transit_avenues_150m),
+  union_metric(parking_max_main_streets)
+) %>%
+  st_union() %>%
+  st_make_valid()
+
+# App III must not overlap App I or App II, or the base-area priority below
+# would hide a conflict in the rules
+stopifnot(
+  "App III overlaps App I" = overlap_m2(app_iii, app_i) < 1,
+  "App III overlaps App II" = overlap_m2(app_iii, app_ii) < 1
+)
+
+# Split every piece into the part inside `poly` and the part outside it, so the
+# pieces always partition RS land.
+split_by <- function(pieces, poly, flag) {
+  inside <- st_intersection(pieces, poly)
+  outside <- st_difference(pieces, poly)
+  bind_rows(
+    mutate(inside, "{flag}" := TRUE),
+    mutate(outside, "{flag}" := FALSE)
+  ) %>%
+    filter(!st_is_empty(geometry)) %>%
+    st_collection_extract("POLYGON")
+}
+
+pieces <- st_sf(geometry = rs_union) %>%
+  split_by(app_iii, "in_app_iii") %>%
+  split_by(app_i, "in_app_i") %>%
+  split_by(app_ii, "in_app_ii") %>%
+  split_by(transit_area, "in_transit")
+stopifnot(
+  "pieces don't add up to RS area" = abs(
+    as.numeric(sum(st_area(pieces)) / st_area(rs_union)) - 1
+  ) <
+    0.001
+)
+
+base_levels <- c("Former RF3", "Rest of RS", "Former RMH")
+parking_levels <- c("Standard", "Transit", "Transit (mature)")
+
+pieces <- pieces %>%
+  mutate(
+    base = case_when(
+      in_app_iii ~ "Former RMH",
+      in_app_i ~ "Former RF3",
+      .default = "Rest of RS"
+    ),
+    height_m = case_when(in_app_iii ~ 5, in_app_ii ~ 8.9, .default = 10),
+    parking = case_when(
+      !in_transit ~ "Standard",
+      in_app_ii ~ "Transit (mature)",
+      .default = "Transit"
+    )
+  )
+
+area_label <- function(height_m, parking) {
+  str_c(sprintf("%.1f m", height_m), parking, sep = " · ")
+}
+category_label <- function(base, height_m, parking) {
+  str_c(base, area_label(height_m, parking), sep = " · ")
+}
+
+# One category per combination of base area, height and parking tier. App II
+# sets both the 8.9 m height and the mature parking rates, so only some
+# combinations occur.
+rs_categories <- pieces %>%
+  group_by(base, height_m, parking) %>%
+  summarize(.groups = "drop") %>%
+  mutate(
+    base = fct(base, levels = base_levels),
+    parking = fct(parking, levels = parking_levels)
+  ) %>%
+  arrange(base, desc(height_m), parking) %>%
+  mutate(
+    area = area_label(height_m, parking),
+    category = fct_inorder(category_label(base, height_m, parking)),
+    rowhomes = if_else(base == "Former RF3", "Allowed", "Banned"),
+    unit_cap = case_when(
+      base == "Former RF3" ~ "150 m² lot area per principal dwelling",
+      base == "Rest of RS" ~ "6",
+      base == "Former RMH" ~ "1"
+    ),
+    parking_rule = case_when(
+      parking == "Standard" ~ "1 per home",
+      base == "Former RF3" & parking == "Transit" ~
+        "Rowhouses 1, apartments 0.7, suites 0, other 1",
+      base == "Former RF3" ~ "Rowhouses and apartments 0.5, suites 0, other 1",
+      .default = "Suites 0, other 1"
+    ),
+    area_ha = as.numeric(st_area(geometry)) / 1e4,
+    pct_area = area_ha / sum(area_ha)
+  )
+category_levels <- levels(rs_categories$category)
+```
+
+```{r}
+#| label: parcels
+#| include: false
+# Parcel counts by rule category, from the City's property information roll
+property_roll <- get_edmonton_property_information(cache_dir = bp_cache)
+
+parcel_counts <- property_roll %>%
+  filter(zoning == "RS", !is.na(latitude), !is.na(longitude)) %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(crs_metric) %>%
+  st_join(select(rs_categories, category), join = st_intersects) %>%
+  st_drop_geometry() %>%
+  count(category, name = "parcels")
+
+# tbl-categories collapses height (not discussed in the post) and keeps only
+# the rowhouse, unit cap and parking rules
+rule_combos <- rs_categories %>%
+  st_drop_geometry() %>%
+  left_join(parcel_counts, by = join_by(category)) %>%
+  mutate(
+    where = case_when(
+      parking == "Standard" ~ "Outside transit areas",
+      base == "Former RF3" & parking == "Transit (mature)" ~
+        "Transit areas, mature neighbourhoods",
+      .default = "Transit areas"
+    ),
+    where = fct(
+      where,
+      levels = c(
+        "Outside transit areas",
+        "Transit areas",
+        "Transit areas, mature neighbourhoods"
+      )
+    )
+  ) %>%
+  group_by(base, where, rowhomes, unit_cap, parking_rule) %>%
+  summarize(
+    pct_area = sum(pct_area),
+    parcels = sum(parcels, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(base, where)
+stopifnot(
+  "rule combos don't partition RS land" = abs(sum(rule_combos$pct_area) - 1) <
+    1e-9
+)
+```
+
+```{r}
+#| label: permits
+#| include: false
+# permit_number is empty in the open data, so give each permit an id to link the
+# tested permits back to the city-wide set
+bp <- get_edmonton_building_permit_data(
+  cache_dir = bp_cache,
+  end_date = format(permits_as_of)
+) %>%
+  mutate(permit_id = row_number()) %>%
+  filter_edmonton_residential() %>%
+  filter(units_added >= 1, work_type != "(04) Excavation") %>%
+  add_edmonton_project_type() %>%
+  add_edmonton_suite_info() %>%
+  add_edmonton_neighbourhood_type() %>%
+  st_transform(crs_metric)
+stopifnot(max(bp$date_issued) <= permits_as_of)
+
+# Lot size for the year each permit was issued: the assessment roll through
+# 2025, then the property information roll for 2026. A parcel with no lot size
+# can't be matched to a permit, so drop it up front.
+rolls <- bind_rows(
+  get_edmonton_assessment_history(cache_dir = bp_cache, years = 2015:2025),
+  mutate(property_roll, assessment_year = 2026L)
+) %>%
+  mutate(assessment_year = as.integer(assessment_year)) %>%
+  filter(is.finite(lot_size), lot_size > 0)
+last_roll_year <- max(rolls$assessment_year)
+
+# Permits with no coordinates are placed at their parcel in the newest roll,
+# since most of them are on lots subdivided in 2024-26
+property_points <- property_roll %>%
+  filter(!is.na(latitude), !is.na(longitude)) %>%
+  distinct(account_number, .keep_all = TRUE) %>%
+  select(account_number, latitude, longitude)
+
+place_permits <- function(permits) {
+  no_coords <- st_is_empty(permits)
+  placed <- permits[no_coords, ] %>%
+    st_drop_geometry() %>%
+    match_permits_to_parcels(property_roll) %>%
+    left_join(property_points, by = join_by(account_number)) %>%
+    st_as_sf(
+      coords = c("longitude", "latitude"),
+      crs = 4326,
+      na.fail = FALSE
+    ) %>%
+    st_transform(crs_metric) %>%
+    select(-account_number, -match_method, -match_dist_m)
+  bind_rows(permits[!no_coords, ], placed)
+}
+
+# Index of the feature in `y` nearest each feature of `x`, NA if over `max_m` away
+nearest_within <- function(x, y, max_m) {
+  nearest <- st_nearest_feature(x, y)
+  dist_m <- as.numeric(st_distance(x, y[nearest, ], by_element = TRUE))
+  if_else(dist_m <= max_m, nearest, NA_integer_)
+}
+
+# Attach each RS rule category: the rules a permit faces depend on where it is
+piece_columns <- c("base", "height_m", "parking", "in_transit", "in_app_ii")
+categorize_permits <- function(permits) {
+  permits <- st_join(
+    permits,
+    select(pieces, all_of(piece_columns)),
+    join = st_intersects
+  )
+  # Points can sit just off RS land (on a road edge, or a lot that was
+  # rezoned): take the nearest RS piece within 25 m.
+  off_rs <- which(is.na(permits$base) & !st_is_empty(permits))
+  if (length(off_rs) > 0) {
+    snapped <- nearest_within(permits[off_rs, ], pieces, 25)
+    snap <- !is.na(snapped)
+    permits[off_rs[snap], piece_columns] <- st_drop_geometry(
+      pieces[snapped[snap], piece_columns]
+    )
+  }
+  mutate(
+    permits,
+    category = fct(
+      category_label(base, height_m, parking),
+      levels = category_levels
+    )
+  )
+}
+
+# Match each permit to a parcel on the roll for the year it was issued (legal
+# description, then location within 25 m, then address), and take its lot size.
+# A permit with no match can't be tested for site area and passes that test.
+add_lot_size <- function(permits) {
+  permits %>%
+    mutate(roll_year = pmin(year(date_issued), last_roll_year)) %>%
+    group_split(roll_year) %>%
+    map(function(p) {
+      roll <- rolls %>% filter(assessment_year == p$roll_year[1])
+      p %>%
+        match_permits_to_parcels(roll) %>%
+        left_join(
+          roll %>%
+            distinct(account_number, .keep_all = TRUE) %>%
+            select(account_number, lot_size),
+          by = join_by(account_number)
+        ) %>%
+        select(-match_method, -match_dist_m)
+    }) %>%
+    bind_rows()
+}
+
+# RS permits of the given project types since the backtest start. Permit zoning
+# is the lot's current zoning, so pre-2024 permits here are on today's RS land.
+prepare_permits <- function(types) {
+  bp %>%
+    filter(
+      date_issued >= backtest_start,
+      project_type %in% types,
+      str_detect(str_squish(zoning), "^RS(\\s*,\\s*RS)*$")
+    ) %>%
+    mutate(
+      period = fct(
+        case_when(
+          date_issued < open_option_parking ~ period_levels[1],
+          date_issued < zbr_start ~ period_levels[2],
+          .default = period_levels[3]
+        ),
+        levels = period_levels
+      )
+    ) %>%
+    place_permits() %>%
+    categorize_permits() %>%
+    add_lot_size()
+}
+
+permits <- prepare_permits(permit_types)
+# Permits with no location, or too far from RS land, are left out
+unplaced <- permits %>%
+  st_drop_geometry() %>%
+  summarize(n = sum(is.na(category)), .by = period)
+unplaced_in <- function(p) unplaced %>% filter(period == p) %>% pull(n)
+permits <- permits %>% filter(!is.na(category))
+
+# Would the permit have been allowed under the proposed rules? The parking test
+# assumes each site provides at least `site_floor` spaces, or `per_home` per new
+# home if that is more (it never is, at 8 homes or fewer). site_floor = 0 is a
+# flat parking_per_home per home.
+test_permits <- function(
+  permits,
+  site_floor = parking_site_min,
+  per_home = parking_per_home
+) {
+  permits %>%
+    mutate(
+      is_row = str_detect(building_type, "Row House"),
+      is_multi_unit = str_detect(building_type, "Apartment"),
+      # Stacked duplexes only: semi-detached houses have their own site area rule
+      is_duplex = str_detect(building_type, "^Duplex"),
+      is_backyard = project_type == "Backyard House",
+      principal = if_else(
+        is_backyard,
+        0,
+        pmax(units_added - num_secondary_suites, 1)
+      ),
+      accessory = units_added - principal, # suites, or the backyard house itself
+      # 1. Use: row and multi-unit housing only in App I; App III is single
+      #    detached only, with no suites or backyard houses
+      fail_use = case_when(
+        base == "Former RMH" ~
+          !(building_type == "Single Detached House (110)" & accessory == 0),
+        .default = (is_row | is_multi_unit) & base != "Former RF3"
+      ),
+      # 2. Cap: 6 per site, except row/multi-unit in App I; 1 per lot in App III
+      fail_cap = case_when(
+        base == "Former RMH" ~ units_added > 1,
+        .default = units_added > 6 &
+          !((is_row | is_multi_unit) & base == "Former RF3")
+      ),
+      # 3. Site area: site_area_per_principal m2 per principal dwelling for
+      #    duplex, row and multi-unit housing. Only tested from 2024 (RS
+      #    Zone): earlier permits met the old zones' own site area rules, which
+      #    the proposed rules copy. No lot size, no test.
+      fail_site = (is_row | is_multi_unit | is_duplex) &
+        date_issued >= zbr_start &
+        !is.na(lot_size) &
+        lot_size < site_area_per_principal * principal,
+      # 4. Parking: assume parking_text spaces are provided. Multi-unit
+      #    housing uses the studio rate (the lowest) because bedrooms aren't recorded.
+      principal_rate = case_when(
+        !in_transit ~ 1,
+        is_row & in_app_ii ~ 0.5,
+        is_row ~ 1,
+        is_multi_unit & in_app_ii ~ 0.5,
+        is_multi_unit ~ 0.7,
+        .default = 1 # single detached, semi-detached, duplex: Table 6.5
+      ),
+      accessory_rate = if_else(in_transit, 0, 1),
+      parking_required = principal *
+        principal_rate +
+        accessory * accessory_rate,
+      parking_provided = pmax(site_floor, per_home * units_added),
+      fail_parking = parking_provided < parking_required - 1e-9,
+      not_allowed = fail_use | fail_cap | fail_site | fail_parking,
+      # Reason shown in the waterfalls and maps: a permit failing several tests
+      # is counted once, under the first of these. The order is a choice
+      # (parking first, since it does the most damage alone); the upset charts
+      # show the order-free picture.
+      fail_first = fct(
+        case_when(
+          fail_parking ~ "Parking",
+          fail_use ~ "Rowhouse ban",
+          fail_site ~ "Site area",
+          fail_cap ~ "Unit cap"
+        ),
+        levels = c("Parking", "Rowhouse ban", "Site area", "Unit cap")
+      )
+    )
+}
+tests <- test_permits(permits)
+```
+
+```{r}
+#| label: results-data
+#| include: false
+# The parking floors tried in the backtest. Per-site floors also assume
+# parking_per_home spaces per home where that is more.
+sensitivity_floors <- c(0, 3, 4, 5)
+stopifnot(parking_site_min %in% sensitivity_floors)
+
+permits_df <- st_drop_geometry(permits)
+sensitivity <- sensitivity_floors %>%
+  map(function(floor) {
+    t <- test_permits(permits_df, site_floor = floor)
+    backtest <- t$period == period_levels[1]
+    tibble(
+      rule = case_when(
+        floor == 0 ~ str_glue("{parking_per_home} per home"),
+        floor == parking_site_min ~ str_glue("{floor} per site (used)"),
+        .default = str_glue("{floor} per site")
+      ),
+      false_flags = sum(t$units_added[backtest & t$not_allowed]) /
+        sum(t$units_added[backtest]),
+      lost = sum(t$units_added[!backtest & t$not_allowed]),
+      lost_share = lost / sum(t$units_added[!backtest])
+    )
+  }) %>%
+  list_rbind()
+false_flags_at <- function(f) sensitivity$false_flags[sensitivity_floors == f]
+lost_at <- function(f) sensitivity$lost[sensitivity_floors == f]
+stopifnot(
+  # "parking_per_home spaces per home ... can't work"
+  false_flags_at(0) > 0.9,
+  # "Going up to 5 doesn't change the backtest and barely changes the result"
+  false_flags_at(5) == false_flags_at(parking_site_min),
+  abs(lost_at(5) - lost_at(parking_site_min)) / lost_at(parking_site_min) < 0.02
+)
+
+results <- tests %>%
+  st_drop_geometry() %>%
+  group_by(period) %>%
+  summarize(
+    homes = sum(units_added),
+    lost = sum(units_added[not_allowed]),
+    .groups = "drop"
+  ) %>%
+  mutate(period = as.character(period))
+results <- results %>%
+  bind_rows(
+    results %>%
+      filter(period != period_levels[1]) %>%
+      summarize(period = "July 2020 on", homes = sum(homes), lost = sum(lost))
+  ) %>%
+  mutate(allowed = homes - lost, lost_share = lost / homes)
+```
+
+```{r}
+#| label: side-checks
+#| include: false
+# Checks on rules the main test skips: minimum site area for single detached and
+# semi-detached housing. Semi-detached housing is tested only on the side
+# because the roll lists each half of a split lot separately.
+side_min_area <- function(is_semi, base) {
+  case_when(
+    is_semi & base == "Former RF3" ~ 300,
+    is_semi ~ 488.4,
+    base == "Former RF3" ~ 225,
+    .default = 250.8
+  )
+}
+side <- prepare_permits(c("Single detached", "Duplex to Fourplex")) %>%
+  st_drop_geometry() %>%
+  filter(
+    !is.na(category),
+    project_type == "Single detached" |
+      str_detect(building_type, "^Semi-Detached")
+  ) %>%
+  mutate(
+    kind = if_else(
+      project_type == "Single detached",
+      "Single detached",
+      "Semi-detached"
+    ),
+    fail_area = !is.na(lot_size) &
+      lot_size < side_min_area(kind == "Semi-detached", base)
+  ) %>%
+  left_join(
+    tests %>% st_drop_geometry() %>% select(permit_id, not_allowed),
+    by = join_by(permit_id)
+  ) %>%
+  # Single detached permits aren't in the main test, which they would pass
+  mutate(not_allowed = coalesce(not_allowed, FALSE))
+```
+
+```{r}
+#| label: inline-values
+#| include: false
+pct <- function(x) scales::percent(x, accuracy = 0.1)
+results_pick <- function(p, column) {
+  results %>% filter(period == p) %>% pull({{ column }})
+}
+since_oop <- "July 2020 on"
+
+backtest_permits <- tests %>%
+  filter(period == period_levels[1]) %>%
+  st_drop_geometry()
+backtest_flagged <- sum(backtest_permits$not_allowed)
+backtest_total <- nrow(backtest_permits)
+
+# Side checks for the single detached and semi-detached site area rules
+side_since_oop <- side %>% filter(date_issued >= open_option_parking)
+side_pick <- function(k) {
+  side_since_oop %>%
+    filter(kind == k) %>%
+    summarize(
+      permits = n(),
+      fail = sum(fail_area),
+      homes_lost = sum(units_added[fail_area & !not_allowed])
+    )
+}
+single_side <- side_pick("Single detached")
+semi_side <- side_pick("Semi-detached")
+# Where rowhouses stay allowed, and which project types lose homes
+rf3 <- rs_categories %>%
+  st_drop_geometry() %>%
+  left_join(parcel_counts, by = join_by(category)) %>%
+  summarize(
+    share = sum(pct_area[base == "Former RF3"]),
+    parcels = sum(parcels[base == "Former RF3"], na.rm = TRUE),
+    parcels_share = parcels / sum(parcels, na.rm = TRUE)
+  )
+lost_by_type <- tests %>%
+  st_drop_geometry() %>%
+  filter(period != period_levels[1]) %>%
+  summarize(
+    homes = sum(units_added),
+    lost = sum(units_added[not_allowed]),
+    .by = project_type
+  ) %>%
+  mutate(lost_share = lost / homes, share_of_lost = lost / sum(lost))
+type_pick <- function(type, column) {
+  lost_by_type %>% filter(project_type == type) %>% pull({{ column }})
+}
+# Parking on its own: homes in permits that fail the parking test, whatever
+# the other tests say
+parking_alone <- tests %>%
+  st_drop_geometry() %>%
+  filter(period != period_levels[1]) %>%
+  summarize(
+    lost = sum(units_added[fail_parking]),
+    share = lost / sum(units_added)
+  )
+# "Parking minimums alone would do most of the damage"
+stopifnot(between(parking_alone$lost / results_pick(since_oop, lost), 0.5, 1))
+
+# Since 2024: homes lost if all four rules apply, and if each is dropped in turn
+rule_cols <- c(
+  `Unit cap` = "fail_cap",
+  `Rowhouse ban` = "fail_use",
+  `Site area` = "fail_site",
+  Parking = "fail_parking"
+)
+tests_2024 <- tests %>%
+  st_drop_geometry() %>%
+  filter(period == period_levels[3])
+lost_with <- function(rules) {
+  sum(tests_2024$units_added[reduce(map(rules, \(r) tests_2024[[r]]), `|`)])
+}
+lost_all_2024 <- lost_with(rule_cols)
+stopifnot(lost_all_2024 == results_pick(period_levels[3], lost))
+lost_without <- map_dbl(rule_cols, \(r) lost_with(setdiff(rule_cols, r)))
+saved_by_dropping <- lost_all_2024 - lost_without
+parking_2024 <- sum(tests_2024$units_added[tests_2024$fail_parking])
+# Homes lost under each rule in the waterfall (first rule failed), 2024 on
+first_fail_2024 <- tests_2024 %>%
+  filter(!is.na(fail_first)) %>%
+  summarize(lost = sum(units_added), .by = fail_first) %>%
+  complete(fail_first, fill = list(lost = 0))
+first_fail_pick <- function(rule) {
+  first_fail_2024 %>% filter(fail_first == rule) %>% pull(lost)
+}
+# "Unit cap never removes a home that doesn't fail another rule"
+stopifnot(saved_by_dropping[["Unit cap"]] == 0)
+# "Parking is the only rule that does much damage alone"
+stopifnot(which.max(saved_by_dropping) == which(names(rule_cols) == "Parking"))
+
+# July 2020 to 2023: only parking removes homes, mostly fiveplex to eightplex
+tests_2020_2023 <- tests %>%
+  st_drop_geometry() %>%
+  filter(period == period_levels[2])
+stopifnot(
+  # "In practice, only parking bites before 2024"
+  sum(tests_2020_2023$units_added[
+    tests_2020_2023$not_allowed & !tests_2020_2023$fail_parking
+  ]) ==
+    0
+)
+fp_2020_2023 <- tests_2020_2023 %>%
+  filter(project_type == "Fiveplex to Eightplex") %>%
+  summarize(
+    homes = sum(units_added),
+    lost = sum(units_added[not_allowed]),
+    share = lost / homes
+  )
+
+# Pre-2020 check: how many permits are big enough to tell parking floors apart
+backtest_5plus <- backtest_permits %>% filter(units_added >= 5)
+n_backtest_5plus <- nrow(backtest_5plus)
+n_backtest_5plus_flagged <- sum(backtest_5plus$not_allowed)
+
+# Site area test run on rowhouse, apartment and duplex permits from 2020 to 2023,
+# which were legal when issued: any failure is a false flag
+site_check_2020_2023 <- tests_2020_2023 %>%
+  filter(is_row | is_multi_unit | is_duplex, !is.na(lot_size)) %>%
+  mutate(fails = lot_size < site_area_per_principal * principal) %>%
+  summarize(
+    permits = n(),
+    fail = sum(fails),
+    homes = sum(units_added[fails])
+  )
+
+# Permits left out, and site area tests with no lot size
+n_unplaced <- sum(unplaced$n)
+site_tested_2024_on <- tests %>%
+  st_drop_geometry() %>%
+  filter(
+    period == period_levels[3],
+    str_detect(building_type, "Row House|Apartment|^Duplex")
+  )
+n_no_lot <- sum(is.na(site_tested_2024_on$lot_size))
+n_site_tested <- nrow(site_tested_2024_on)
+
+semi_fail_2020_2023 <- side %>%
+  filter(kind == "Semi-detached", period == period_levels[2]) %>%
+  pull(fail_area) %>%
+  mean()
+
+stopifnot(
+  # "Flags 3 permits, 1.2% of homes: three 8-home rowhouses"
+  backtest_flagged == 3,
+  between(results_pick(period_levels[1], lost_share), 0.011, 0.013),
+  # "Single detached changes almost nothing"
+  single_side$fail / single_side$permits < 0.02,
+  # "Semi-detached fails the backtest"
+  semi_fail_2020_2023 > 0.15,
+  # "Fiveplex to eightplex rowhouses take most of the losses"
+  type_pick("Fiveplex to Eightplex", share_of_lost) > 0.8,
+  # "Backyard houses come through almost untouched"
+  type_pick("Backyard House", lost_share) < 0.01,
+  # "Most of the losses come after 2024"
+  results_pick(period_levels[3], lost) > results_pick(period_levels[2], lost)
+)
+```
+
+```{r}
+#| label: plot-helpers
+#| include: false
+# Permits are shown under the first test they fail, as in the waterfalls.
+outcome_levels <- c("Allowed", levels(tests$fail_first))
+# Deliberate override of the default magma scale: allowed permits get a hue
+# outside the ramp so they stand apart from the failure categories. Fixed
+# across maps so each outcome keeps its colour.
+outcome_colours <- c(
+  "Allowed" = "#1A9E8F",
+  set_names(
+    viridisLite::magma(length(outcome_levels) - 1, begin = 0.2, end = 0.85),
+    outcome_levels[-1]
+  )
+)
+# Same extent for every permit map
+permit_bbox <- tests %>%
+  filter(period != period_levels[1]) %>%
+  st_buffer(500) %>%
+  st_bbox()
+
+# Every figure is rendered at the same fig-width, so the same point size reads
+# the same on the page in every figure. Keep text sizes to these:
+# big_titles() for titles and subtitles, the theme defaults for everything else,
+# and label_size for geom_text/annotate (matches the theme's 8.8 pt axis text).
+label_size <- 8.8 / .pt
+big_titles <- function(scale = 1.3) {
+  theme(
+    plot.title = element_text(size = rel(1.2 * scale)),
+    plot.subtitle = element_text(size = rel(scale))
+  )
+}
+
+permit_outcome_map <- function(data, period_text, n_unplaced, title) {
+  map_data <- data %>%
+    mutate(
+      outcome = fct(
+        if_else(is.na(fail_first), "Allowed", as.character(fail_first)),
+        levels = outcome_levels
+      ) %>%
+        fct_drop()
+    ) %>%
+    arrange(desc(units_added)) # small dots drawn on top
+
+  ggplot(st_crop(rs_categories, permit_bbox)) +
+    layers_map_base(mode = "light", roads_type = "major") +
+    geom_sf(fill = "grey85", colour = NA) +
+    lrt_guides(permit_bbox, stop_shape = 4, stop_size = 1.2) +
+    geom_sf(
+      data = map_data,
+      aes(size = units_added, fill = outcome),
+      shape = 21,
+      colour = "white",
+      stroke = 0.2,
+      alpha = 0.6
+    ) +
+    scale_size_area(max_size = 4, breaks = c(1, 2, 4, 6, 8), limits = c(0, 8)) +
+    scale_fill_manual(values = outcome_colours) +
+    coord_sf(
+      xlim = permit_bbox[c("xmin", "xmax")],
+      ylim = permit_bbox[c("ymin", "ymax")]
+    ) +
+    theme_map("light") +
+    big_titles() +
+    guides(
+      fill = guide_legend(order = 1, override.aes = list(size = 3)),
+      size = guide_legend(
+        order = 2,
+        override.aes = list(fill = "grey40", colour = "white")
+      )
+    ) +
+    labs(
+      title = title,
+      subtitle = str_c("Infill permits, ", period_text, ", on today's RS land"),
+      fill = "Under the proposed rules",
+      size = "Homes added",
+      caption = str_c(
+        CAPTION_COE,
+        "\nPermits failing several tests are shown under the first of: parking, rowhouse ban, site area, unit cap."
+      )
+    )
+}
+
+# One bar per project type, each followed by what it loses to each test, ending
+# in the homes that would be allowed.
+waterfall_steps <- function(data) {
+  d <- st_drop_geometry(data)
+  steps <- permit_types %>%
+    map(function(p) {
+      x <- filter(d, project_type == p)
+      bind_rows(
+        tibble(
+          label = str_c("+ ", p),
+          value = sum(x$units_added),
+          group = p,
+          kind = "up"
+        ),
+        x %>%
+          filter(!is.na(fail_first)) %>%
+          group_by(fail_first) %>%
+          summarize(value = -sum(units_added), .groups = "drop") %>%
+          arrange(fail_first) %>%
+          transmute(
+            label = str_c("− ", p, ": ", fail_first),
+            value,
+            group = "Removed",
+            kind = "down"
+          )
+      )
+    }) %>%
+    list_rbind()
+  allowed <- sum(d$units_added[!d$not_allowed])
+  stopifnot(
+    "waterfall doesn't end at allowed homes" = sum(steps$value) == allowed
+  )
+  bind_rows(
+    steps,
+    tibble(
+      label = "Allowed",
+      value = allowed,
+      group = "Allowed",
+      kind = "total"
+    )
+  )
+}
+
+waterfall_plot <- function(steps, title, subtitle) {
+  steps <- steps %>%
+    mutate(
+      i = row_number(),
+      end = if_else(
+        kind == "total",
+        value,
+        cumsum(if_else(kind == "total", 0, value))
+      ),
+      start = if_else(kind == "total", 0, lag(end, default = 0)),
+      txt = if_else(
+        kind == "up",
+        str_c("+", scales::comma(value)),
+        scales::comma(value)
+      )
+    )
+  # Deliberate override of the default magma scale: removals are grey and the
+  # allowed total takes the "Allowed" colour used on the permit maps, so both
+  # stand apart from the project-type ramp.
+  fills <- c(
+    set_names(
+      viridisLite::magma(length(permit_types), begin = 0.2, end = 0.85),
+      permit_types
+    ),
+    Removed = "grey55",
+    Allowed = outcome_colours[["Allowed"]]
+  )
+  ggplot(steps, aes(fill = group)) +
+    geom_rect(aes(
+      xmin = i - 0.4,
+      xmax = i + 0.4,
+      ymin = pmin(start, end),
+      ymax = pmax(start, end)
+    )) +
+    geom_text(
+      aes(x = i, y = pmax(start, end), label = txt),
+      vjust = -0.4,
+      size = label_size
+    ) +
+    scale_x_continuous(breaks = steps$i, labels = str_wrap(steps$label, 14)) +
+    scale_y_continuous(
+      labels = scales::label_comma(),
+      expand = expansion(mult = c(0, 0.1))
+    ) +
+    scale_fill_manual(values = fills) +
+    theme_jd("light") +
+    theme(legend.position = "none") +
+    big_titles() +
+    labs(
+      title = title,
+      subtitle = subtitle,
+      x = NULL,
+      y = "Homes",
+      caption = str_c(
+        CAPTION_COE,
+        "\nPermits failing several tests are removed once, under the first of:",
+        "\nparking, rowhouse ban, site area, unit cap."
+      )
+    )
+}
+```
+
+Last week, Edmonton's city administration released its [proposed amendments](https://www.edmonton.ca/sites/default/files/public-files/documents/markup-rationale-proposed-zoning-bylaw-text-amendments.pdf?cb=1797521597) to the Zoning Bylaw, written to comply with the provincial directive on zoning.
+For those not in the know, the provincial directive orders Edmonton to revert its small-scale residential zone (RS zone) to pre-2024 rules on density, use and height.
+The province also wants Edmonton to bring back the parking minimums it dropped in 2020.
+To see what that would actually do, I applied the proposed rules to every backyard house and plex permitted on RS land since July 2020, when Edmonton removed parking minimums.
+`r scales::comma(results_pick(since_oop, lost))` of the `r scales::comma(results_pick(since_oop, homes))` homes (`r pct(results_pick(since_oop, lost_share))`) would not have been allowed.
+Most of them are in fiveplex to eightplex rowhouses, and parking is the biggest single reason.
+
+In this post, I summarize the changes, map out the complexity of the new regulations, and backtest them against the permits issued since 2020.
+
+::: {.callout-note}
+## Terms used in this post
+
+-   **RS zone:** Edmonton's small-scale residential zone, which took effect on January 1, 2024, with the new Zoning Bylaw (the "ZBR", or Zoning Bylaw Renewal).
+-   **Former RF3 areas:** the parts of the RS zone that used to be zoned RF3, an old zone that allowed rowhouses and small apartments. Almost all of this land is in the mature neighbourhoods. The amendments keep rowhouses only here.
+-   **Open option parking:** Edmonton removed its minimum parking requirements on July 2, 2020. Since then, builders choose how much parking to provide.
+-   **Principal dwelling:** a home that isn't a suite or a backyard house. A rowhouse with a suite is two homes but one principal dwelling.
+-   **Backtest:** applying rules to past permits, as if they had been in force at the time.
+:::
+
+## Key facts
+
+-   If the proposed rules had been in place since July 2020, `r scales::comma(results_pick(since_oop, lost))` of the `r scales::comma(results_pick(since_oop, homes))` homes permitted in RS-zoned backyard houses and plexes would not have been allowed. That's `r pct(results_pick(since_oop, lost_share))` of them.
+
+-   Most of the damage would have come after the RS zone took effect in 2024. Since then, `r pct(results_pick(period_levels[3], lost_share))` of these homes would not have been allowed, compared with `r pct(results_pick(period_levels[2], lost_share))` from July 2020 to 2023.
+
+-   Fiveplex to eightplex rowhouses are most affected: they account for `r pct(type_pick("Fiveplex to Eightplex", share_of_lost))` of the homes lost, and `r pct(type_pick("Fiveplex to Eightplex", lost_share))` of all fiveplex to eightplex homes would not have been allowed.
+
+-   Rowhouses would only be allowed in the former RF3 areas: `r pct(rf3$share)` of RS land and `r scales::comma(rf3$parcels)` parcels. Everywhere else, a lot is capped at six homes, and outside transit areas every home needs a parking space.
+
+-   Parking minimums alone would do most of the damage. Even without the rowhouse ban, the unit cap or the site area rules, `r scales::comma(parking_alone$lost)` homes permitted since July 2020 (`r pct(parking_alone$share)`) would have failed the parking requirements.
+
+A "lost" home here is one that couldn't have been built *as permitted*, not necessarily one that would never exist: some builders would have redesigned, or built elsewhere.
+That's why this post also tests every combination of the rules (see @sec-sensitivity), to show how much of the headline depends on any one of them being designed around or dropped.
+
+
+## What the amendments change
+
+The province wants density, use and height back to where they were before 2024.
+The amendments do this by keeping a single RS zone but splitting its land into areas that take on the rules of the old zones that used to be there:
+
+-   **Rowhouses and small apartments are banned** except in the former RF3 areas (Appendix I of the proposed text), which cover `r pct(rf3$share)` of RS land. Almost all of it sits inside the former Mature Neighbourhood Overlay. There, rowhouses and apartments need 150 m² of lot per principal dwelling, so a 600 m² lot could hold four rowhouses, each with a suite.
+-   **Everywhere else, a lot is capped at six homes.** In practice, that means a house, duplex or semi-detached house plus suites and backyard houses, up to six homes in total, and no rowhouses or apartments. The few former RMH areas (Lee Ridge and Dunluce) go back to single detached houses only, with no suites or backyard houses.
+-   **Height is capped at 8.9 m** in the former Mature Neighbourhood Overlay area (Appendix II) and 10.0 m elsewhere, with 6.5 m for backyard houses.
+-   **Parking minimums return.** Outside transit areas, every home needs one space, including suites and backyard houses. Transit areas are land within 600 m of an LRT station (open or under construction), within 150 m of a former transit avenue, or inside the former Main Streets Overlay. There, suites and backyard houses need no parking, but other homes still need one space. Rowhouses and apartments in former RF3 transit areas get lower rates: 0.5 spaces per home inside the mature neighbourhoods, and 0.7 for apartments elsewhere (suites still need none).
+
+These rules overlap, so the same RS zone ends up with `r nrow(rule_combos)` different combinations of rowhouse, unit cap and parking rules. @tbl-categories lists each one with its share of RS land and number of parcels.
+
+```{r}
+#| label: tbl-categories
+#| tbl-cap: "The proposed rules by land category"
+rule_combos %>%
+  gt(groupname_col = "base", rowname_col = "where") %>%
+  cols_label(
+    rowhomes = "Rowhouses",
+    unit_cap = "Unit cap",
+    parking_rule = "Minimum parking",
+    pct_area = "Share of RS",
+    parcels = "Parcels"
+  ) %>%
+  fmt_percent(pct_area, decimals = 1) %>%
+  fmt_integer(parcels) %>%
+  summary_rows(
+    groups = everything(),
+    columns = c(pct_area, parcels),
+    fns = list(label = "Total", fn = "sum"),
+    fmt = list(
+      ~ fmt_percent(., columns = pct_area, decimals = 1),
+      ~ fmt_integer(., columns = parcels)
+    ),
+    missing_text = ""
+  ) %>%
+  tab_header("RS land by rule category") %>%
+  opt_stylize_jd(mode = "light") %>%
+  finalize_gt(source = CAPTION_COE)
+```
+
+@fig-map-use-parking puts these rules on a map. Darker colours are the most restrictive and brighter colours the most permissive.
+Rowhouses are allowed in only a few areas to begin with.
+Much of the west end, along the Valley Line West, falls under the rowhouse ban, though the transit areas around the LRT do get reduced parking requirements.
+
+Rowhouses stay legal around Blatchford in the north and in pockets around Whyte Ave, Mill Creek Ravine and Bonnie Doon.
+These areas have no hard unit cap, just the sliding scale by lot area, and lower parking requirements.
+As in the west, it's the LRT that reduces the parking requirements there.
+
+```{r}
+#| label: fig-map-use-parking
+#| fig-cap: "RS land by rowhouse permission and parking requirements under the proposed amendments"
+#| fig-alt: "Map of Edmonton's RS-zoned land coloured by whether rowhouses are allowed and which parking minimums apply. Rowhouses stay allowed only in scattered former RF3 blocks north of downtown, around Bonnie Doon and south of Whyte Avenue; some of these sit in transit areas where rowhouses need only 0.5 spaces per home. Everywhere else rowhouses are banned, with reduced parking for suites and backyard houses only near LRT stops and former transit avenues."
+#| fig-width: 10
+#| fig-height: 7.5
+# Two-line labels: rowhouse permission and unit cap, then minimum parking spaces per home.
+# These match parking_rule in tbl-categories.
+use_parking_levels <- c(
+  "Rowhouses banned, max 6 homes\n1 per home",
+  "Rowhouses banned, max 6 homes\nSuites 0, other homes 1",
+  "Rowhouses allowed, 1 home per 150 m² of lot\n1 per home",
+  "Rowhouses allowed, 1 home per 150 m² of lot\nRowhouses 1, apartments 0.7, suites 0",
+  "Rowhouses allowed, 1 home per 150 m² of lot\nRowhouses and apartments 0.5, suites 0"
+)
+use_parking <- pieces %>%
+  filter(base != "Former RMH") %>%
+  mutate(
+    use_parking = case_when(
+      base == "Former RF3" & parking == "Standard" ~ use_parking_levels[3],
+      base == "Former RF3" & parking == "Transit" ~ use_parking_levels[4],
+      base == "Former RF3" ~ use_parking_levels[5],
+      parking == "Standard" ~ use_parking_levels[1],
+      .default = use_parking_levels[2]
+    ) %>%
+      fct(levels = use_parking_levels)
+  ) %>%
+  group_by(use_parking) %>%
+  summarize(.groups = "drop")
+
+ggplot(use_parking) +
+  layers_map_base(mode = "light", roads_type = "major") +
+  geom_sf(aes(fill = use_parking), colour = NA) +
+  lrt_guides(stop_size = 0.6) +
+  theme_map("light") +
+  big_titles() +
+  guides(fill = guide_legend(ncol = 1)) +
+  theme(
+    legend.position = "right",
+    legend.box.just = "left",
+    legend.key.spacing.y = unit(8, "pt")
+  ) +
+  labs(
+    title = str_glue(
+      "Rowhouses would stay legal on only {scales::percent(rf3$share, accuracy = 1)} of RS land"
+    ),
+    subtitle = "Rowhouse permission, unit cap and minimum parking under the proposed amendments",
+    fill = "Rowhouses, unit cap and minimum parking\n(spaces per home)",
+    caption = str_c(
+      CAPTION_COE,
+      "Former RMH areas not shown.",
+      sep = "\n"
+    )
+  )
+```
+
+## How I test a permit
+
+I take every backyard house, duplex to fourplex and fiveplex to eightplex permit issued since 2015 on land that is zoned RS today.
+Using each permit's location, I test it against four of the rollback's rules:
+
+-   **Rowhouse ban:** a rowhouse or apartment fails outside the former RF3 areas. In the former RMH areas, anything but a single detached house fails, backyard houses included.
+-   **Unit cap:** a permit with more than six homes fails, unless it is a rowhouse or apartment in the former RF3 areas. In the former RMH areas, the cap is one.
+-   **Minimum site area:** a duplex, rowhouse or apartment needs 150 m² of lot per principal dwelling. I match each permit to its parcel in the City's assessment roll for the year it was issued and take the lot size from there. I only apply this rule to permits from 2024 on, because earlier permits already had to meet the old zones' site area rules, which the amendments copy.
+-   **Parking:** I work out how many spaces the permit would need under the proposed minimums, depending on whether it is in a transit area, and compare that with the parking the site provides.
+
+A permit that fails any of the four would not have been allowed.
+When a permit fails more than one, the waterfalls and maps below count it once, under the first of parking, rowhouse ban, site area and unit cap.
+That order is arbitrary, so @sec-sensitivity also counts the homes that fail each combination of rules, with no ordering.
+Height isn't tested, because permits don't record it.
+
+The hard part is parking: permits don't record how many spaces were built.
+So the parking test rests on an assumption about how much parking each site provides: at least `r parking_site_min` spaces per site, or `r parking_per_home` per home where that is more.[^parking-rate]
+Lot width, not the number of homes, limits how many spaces a lot can fit, and fitting more than four next to a rowhouse project is hard on most lots.
+That makes the assumption generous for a typical site.
+I check this assumption against older permits in @sec-parking-check.
+
+[^parking-rate]: The `r parking_per_home` per home comes from a [study of parking provision by City staff](https://pub-edmonton.escribemeetings.com/filestream.ashx?DocumentId=312808), and works out to about `r round(parking_per_home * 8)` spaces for an eight-home project.
+
+## What it would have cost
+
+Let's put it all together.
+Under the proposed rules, `r scales::comma(results_pick(since_oop, lost))` of `r scales::comma(results_pick(since_oop, homes))` homes permitted since July 2020 would not have been allowed.
+Parking minimums alone would have blocked `r scales::comma(parking_alone$lost)` of them (`r pct(parking_alone$share)`), before the rowhouse ban, the unit cap or site area even come into play.
+
+```{r}
+#| label: tbl-results
+#| tbl-cap: "Homes that would not have been allowed under the proposed rules"
+# The pre-2020 check is reported with the parking assumption (tbl-backtest).
+# The total row is a gt summary; its share is total lost over total homes, not
+# a sum of the period shares. Both calls share an id so they render as one row.
+results_since_oop <- results %>%
+  filter(period %in% period_levels[-1]) %>%
+  select(period, homes, allowed, lost, lost_share)
+stopifnot(
+  sum(results_since_oop$lost) == results_pick(since_oop, lost),
+  sum(results_since_oop$homes) == results_pick(since_oop, homes)
+)
+results_since_oop %>%
+  gt(rowname_col = "period") %>%
+  cols_label(
+    homes = "Homes",
+    allowed = "Allowed",
+    lost = "Lost",
+    lost_share = "Share lost"
+  ) %>%
+  fmt_integer(c(homes, allowed, lost)) %>%
+  fmt_percent(lost_share, decimals = 1) %>%
+  grand_summary_rows(
+    columns = c(homes, allowed, lost),
+    fns = list(total = "July 2020 on" ~ sum(.)),
+    fmt = ~ fmt_integer(.)
+  ) %>%
+  grand_summary_rows(
+    columns = lost_share,
+    fns = list(
+      total = "July 2020 on" ~ sum(results_since_oop$lost) /
+        sum(results_since_oop$homes)
+    ),
+    fmt = ~ fmt_percent(., decimals = 1)
+  ) %>%
+  tab_header("Homes in RS infill permits") %>%
+  tab_stubhead("Issued") %>%
+  opt_stylize_jd(mode = "light") %>%
+  finalize_gt(source = CAPTION_COE)
+```
+
+### July 2020 to December 2023
+
+Let's look deeper at the period from July 2, 2020 to December 31, 2023, when Edmonton had open option parking (no parking minimums) but had not yet adopted the new Zoning Bylaw.
+In practice, parking is the only proposed rule that binds in this period, because the zones in force then already had similar limits on use and density.
+@fig-waterfall-2020-2023 shows that with my parking assumption, `r scales::comma(fp_2020_2023$lost)` of the `r scales::comma(fp_2020_2023$homes)` homes in fiveplex to eightplex permits (`r pct(fp_2020_2023$share)`) would be blocked by parking.
+Those are the only homes lost in this period: `r pct(results_pick(period_levels[2], lost_share))` of homes overall.
+
+::: {.callout-tip}
+## How to read a waterfall chart
+
+Coloured bars add homes, one bar per project type.
+Grey bars take away the homes that would fail a proposed rule.
+Each home is counted under the first rule it fails, in the order shown in the chart's footnote.
+The last bar is what's left: the homes that would still be allowed.
+Some duplex to fourplex permits are rowhouses, which is why they can fail the rowhouse ban.
+:::
+
+```{r}
+#| label: fig-waterfall-2020-2023
+#| fig-cap: "Homes in RS infill permits, July 2020 to December 2023: added by project type, lost to each rule, and allowed"
+#| fig-alt: "Waterfall chart of homes in RS infill permits from July 2020 to December 2023. Bars add homes in backyard house, duplex to fourplex and fiveplex to eightplex permits, then subtract homes that would fail the proposed rules, ending in the homes that would be allowed. The only removals are fiveplex to eightplex homes that fail parking."
+#| fig-width: 10
+#| fig-height: 6
+tests %>%
+  filter(period == period_levels[2]) %>%
+  waterfall_steps() %>%
+  waterfall_plot(
+    str_glue(
+      "Parking alone would have blocked {scales::percent(results_pick(period_levels[2], lost_share), accuracy = 1)} of homes"
+    ),
+    "Homes in RS infill permits, July 2, 2020 to December 31, 2023"
+  )
+```
+
+@fig-permit-map-2020-2023 shows that the lost homes are in the larger projects.
+With five or more homes that each need a space, they need more than the four spaces I assume a typical site can fit.
+
+```{r}
+#| label: fig-permit-map-2020-2023
+#| fig-cap: "Infill permits from July 2, 2020 to December 31, 2023 on today's RS land: would they be allowed under the proposed amendments?"
+#| fig-alt: "Map of infill permits issued from July 2020 to December 2023 on land zoned RS today, one dot per permit sized by the number of homes added and coloured by whether it would be allowed under the proposed amendments. There are far fewer dots than since 2024, mostly small ones in central neighbourhoods. Nearly all are allowed; the few failures are fiveplex to eightplex rowhouses that fail on parking."
+#| fig-width: 10
+#| fig-height: 9.4
+permit_outcome_map(
+  filter(tests, period == period_levels[2]),
+  "July 2, 2020 to December 31, 2023",
+  unplaced_in(period_levels[2]),
+  "Parking would have blocked the larger projects"
+)
+```
+
+### Since 2024
+
+Since 2024, the rowhouse ban, site area and unit cap rules come into play alongside parking.
+@fig-waterfall-2024-on shows the homes each one would have blocked.
+Again, the fiveplex to eightplex category takes most of the hit, since these projects are the likeliest to be rowhouses, to have more than six homes, and to need more parking than a lot can fit.
+All told, `r pct(results_pick(period_levels[3], lost_share))` of the homes permitted since 2024 would not have been allowed.
+
+```{r}
+#| label: fig-waterfall-2024-on
+#| fig-cap: "Homes in RS infill permits since January 2024: added by project type, lost to each rule, and allowed"
+#| fig-alt: "Waterfall chart of homes in RS infill permits since January 2024. Bars add homes in backyard house, duplex to fourplex and fiveplex to eightplex permits, then subtract homes that would fail the proposed rules, ending in the homes that would be allowed. Nearly all removals are fiveplex to eightplex homes: most fail parking, fewer fail the rowhouse ban, and a few fail site area; the unit cap removes none that don't already fail another rule. Backyard houses lose none and duplex to fourplex only a few."
+#| fig-width: 10
+#| fig-height: 6
+tests %>%
+  filter(period == period_levels[3]) %>%
+  waterfall_steps() %>%
+  waterfall_plot(
+    str_glue(
+      "{scales::percent(results_pick(period_levels[3], lost_share), accuracy = 1)} of homes would not have been allowed"
+    ),
+    str_c(
+      "Homes in RS infill permits, January 2024 to ",
+      format(permits_as_of, "%B %-d, %Y")
+    )
+  )
+```
+
+@fig-permit-map shows where the lost homes are.
+Parking is the most common reason almost everywhere, since a project of five or more homes needs more than the four spaces I assume a typical site has.
+
+```{r}
+#| label: fig-permit-map
+#| fig-cap: "Infill permits since 2024 on RS land: would they be allowed under the proposed amendments?"
+#| fig-alt: "Map of RS-zoned infill permits issued since January 2024, one dot per permit sized by the number of homes added and coloured by whether it would be allowed under the proposed amendments and, if not, which tests it fails. Allowed permits, mostly backyard houses and small plexes, are spread across central and outer neighbourhoods. Most failures are larger rowhouse permits that fail parking, spread across the mature neighbourhoods and the west and north; fewer fail the rowhouse ban, and a few fail site area."
+#| fig-width: 10
+#| fig-height: 9.4
+permit_outcome_map(
+  filter(tests, period == period_levels[3]),
+  str_c("January 2024 to ", format(permits_as_of, "%B %-d, %Y")),
+  unplaced_in(period_levels[3]),
+  "Parking is the most common reason permits would fail"
+)
+```
+
+## Setting back the City Plan
+
+```{r}
+#| label: bp-hypothetical
+#| include: false
+chart_end <- floor_date(permits_as_of, "month") - days(1) # last complete month
+
+bp_all <- bp %>% filter(date_issued <= chart_end)
+
+removed_permits <- tests %>%
+  st_drop_geometry() %>%
+  filter(not_allowed, between(date_issued, open_option_parking, chart_end))
+stopifnot(!anyDuplicated(removed_permits$permit_id))
+bp_hyp <- bp_all %>% filter(!permit_id %in% removed_permits$permit_id)
+stopifnot(
+  "removed homes don't match the failing permits" = sum(bp_all$units_added) -
+    sum(bp_hyp$units_added) ==
+    sum(removed_permits$units_added)
+)
+
+# Cumulative homes permitted by neighbourhood type since open option parking
+cumulate <- function(data, scenario) {
+  data %>%
+    st_drop_geometry() %>%
+    filter(!is.na(neighbourhood_type), date_issued >= open_option_parking) %>%
+    mutate(month = make_date(year, month_number, 1)) %>%
+    group_by(neighbourhood_type, month) %>%
+    summarize(units = sum(units_added), .groups = "drop") %>%
+    complete(
+      neighbourhood_type,
+      month = seq(
+        floor_date(open_option_parking, "month"),
+        floor_date(chart_end, "month"),
+        by = "month"
+      ),
+      fill = list(units = 0)
+    ) %>%
+    arrange(month) %>%
+    group_by(neighbourhood_type) %>%
+    mutate(cumulative = cumsum(units), scenario = scenario) %>%
+    ungroup()
+}
+cumulative <- bind_rows(
+  cumulate(bp_all, "Actual"),
+  cumulate(bp_hyp, "Hypothetical")
+)
+```
+
+Edmonton's City Plan aims for half of all new homes to come from infill by the time the city reaches two million people.
+The goal is more balanced, fiscally sustainable growth, and the RS zone was a key tool for getting there.
+
+@fig-hyp-cumulative-since-oop shows the cumulative number of homes permitted by neighbourhood type since July 2, 2020, when Edmonton removed minimum parking requirements.
+There are two scenarios: the actual observed numbers, and a hypothetical that removes every permit that would fail the proposed rules.
+Since 2025, mature neighbourhoods have picked up the pace, permitting homes about as quickly as the areas outside the Henday.
+Under the hypothetical scenario, that progress is gone and mature neighbourhoods stay on their old, slower pace.
+
+```{r}
+#| label: fig-hyp-cumulative-since-oop
+#| fig-cap: "Cumulative homes permitted by neighbourhood type since open option parking (July 2, 2020), actual and if the proposed amendments had applied"
+#| fig-alt: "Line chart of cumulative homes permitted since July 2020 for four neighbourhood types, with solid lines for actual permits and dotted lines for permits left after removing those that would fail the proposed RS rules, and a dashed vertical line where the RS zone takes effect in January 2024. Outside the Henday rises fastest, to about 37,000 homes by late 2026, and its dotted line sits on top of the solid one. Mature neighbourhoods end near 23,000 actual homes but only about 17,000 in the hypothetical, with the gap opening after 2024. Between mature and the Henday ends near 19,000 and loses little. Downtown stays under 2,000."
+#| fig-width: 10
+#| fig-height: 6
+ggplot(
+  cumulative,
+  aes(
+    x = month,
+    y = cumulative,
+    colour = neighbourhood_type,
+    linetype = scenario
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = zbr_start, linetype = "dashed", colour = "grey40") +
+  annotate(
+    "text",
+    x = zbr_start,
+    y = Inf,
+    label = "RS Zone (ZBR) takes effect",
+    vjust = 5,
+    hjust = 1.1,
+    size = label_size,
+    colour = "grey40"
+  ) +
+  scale_linetype_manual(values = c(Actual = "solid", Hypothetical = "dotted")) +
+  scale_x_date(date_labels = "%B\n%Y", date_breaks = "1 year") +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Cumulative homes permitted since open option parking",
+    subtitle = "July 2020-November 2026",
+    colour = "Neighbourhood type",
+    linetype = NULL,
+    x = NULL,
+    y = "Cumulative homes permitted",
+    caption = CAPTION_COE
+  ) +
+  theme_jd("light") +
+  big_titles()
+```
+
+@fig-hyp-gap-outside-mature shows the same scenario another way.
+This plots the cumulative number of homes permitted outside the Henday minus the number of homes permitted in mature neighbourhoods since July 2, 2020.
+A rising line, as we see from 2020 until 2025, means growth at the edge is outpacing infill.
+A flat line, as we see from 2025 to today, means the two are growing at the same pace.
+By 2025, Edmonton had reached the balanced growth the City Plan envisions.
+The province's zoning rollback will put all of that at risk.
+
+```{r}
+#| label: fig-hyp-gap-outside-mature
+#| fig-cap: "Cumulative gap in homes permitted between outside the Henday and mature neighbourhoods since open option parking (July 2, 2020), actual and if the proposed amendments had applied"
+#| fig-alt: "Line chart of the cumulative gap in homes permitted between neighbourhoods outside the Henday and mature neighbourhoods since July 2020, with a solid line for actual permits and a dotted line for the hypothetical with permits that fail the proposed RS rules removed, and a dashed vertical line where the RS zone takes effect in January 2024. Outside the Henday permits more homes throughout. The actual gap climbs to about 15,000 homes by early 2025 and then levels off, ending near 14,000 in late 2026. In the hypothetical the two lines nearly match until 2024, then the gap keeps widening to about 20,000 because mature neighbourhoods lose homes."
+#| fig-width: 10
+#| fig-height: 6
+gap <- cumulative %>%
+  filter(neighbourhood_type %in% c("Outside Henday", "Mature")) %>%
+  select(month, scenario, neighbourhood_type, cumulative) %>%
+  pivot_wider(names_from = neighbourhood_type, values_from = cumulative) %>%
+  mutate(gap = `Outside Henday` - Mature)
+
+ggplot(gap, aes(x = month, y = gap, linetype = scenario)) +
+  geom_line(linewidth = 1, colour = "#b63679") +
+  geom_vline(xintercept = zbr_start, linetype = "dashed", colour = "grey40") +
+  annotate(
+    "text",
+    x = zbr_start,
+    y = Inf,
+    label = "RS Zone (ZBR) takes effect",
+    vjust = 5,
+    hjust = 1.1,
+    size = label_size,
+    colour = "grey40"
+  ) +
+  scale_linetype_manual(values = c(Actual = "solid", Hypothetical = "dotted")) +
+  scale_x_date(date_labels = "%B\n%Y", date_breaks = "1 year") +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Cumulative gap of homes permitted",
+    subtitle = "Outside the Henday minus mature neighbourhoods, July 2020-November 2026",
+    linetype = NULL,
+    x = NULL,
+    y = "Cumulative gap in homes permitted",
+    caption = CAPTION_COE
+  ) +
+  theme_jd("light") +
+  big_titles()
+```
+
+## Sensitivity analysis {#sec-sensitivity}
+
+This analysis depends on two choices: how to count a home that fails several rules at once, and how much parking to assume each site provides.
+This section tests both.
+
+### Which rules do the damage? {#sec-which-rules}
+
+Most lost homes fail more than one rule, and the waterfalls count each home only under the first one it fails.
+These two charts take the order out of it.
+
+@fig-upset-2024-on counts lost homes by the exact combination of rules their permit fails, so each home sits in exactly one bar.
+The unit cap never acts alone: every permit over the cap is also a rowhouse outside the former RF3 areas.
+Parking is the only rule that does much damage alone: `r scales::comma(saved_by_dropping[["Parking"]])` homes fail parking and nothing else, compared with `r scales::comma(saved_by_dropping[["Rowhouse ban"]])` for the rowhouse ban alone and `r scales::comma(saved_by_dropping[["Site area"]])` for site area alone.
+So relaxing the unit cap, the rowhouse ban or site area on its own would save almost nothing.
+Relaxing parking would save `r scales::comma(saved_by_dropping[["Parking"]])` homes (`r pct(saved_by_dropping[["Parking"]] / lost_all_2024)` of those lost since 2024).
+Most lost homes fail two or more rules, so even just relaxing parking minimums leaves most of them blocked.
+
+::: {.callout-tip}
+## How to read an UpSet chart
+
+Each bar is a group of homes; the taller the bar, the more homes.
+The dots under a bar mark the exact rules that group fails, so each home is counted in exactly one bar.
+:::
+
+```{r}
+#| label: fig-upset-2024-on
+#| fig-cap: "Homes in RS infill permits since January 2024 that would not be allowed, by the combination of proposed rules they fail"
+#| fig-alt: "UpSet plot of homes lost since January 2024 by the exact combination of rules failed. Each bar is one combination, with dots below marking which of unit cap, rowhouse ban, site area and parking it includes. The tallest bars are unit cap plus rowhouse ban plus parking and parking alone, followed by unit cap plus rowhouse ban. The unit cap never appears without the rowhouse ban."
+#| fig-width: 10
+#| fig-height: 6
+rule_levels <- levels(tests$fail_first)
+
+combos <- tests %>%
+  sf::st_drop_geometry() %>%
+  filter(period == period_levels[3], not_allowed) %>%
+  mutate(
+    combo = str_c(
+      if_else(fail_cap, "Unit cap|", ""),
+      if_else(fail_use, "Rowhouse ban|", ""),
+      if_else(fail_site, "Site area|", ""),
+      if_else(fail_parking, "Parking|", "")
+    ) %>%
+      str_remove("\\|$")
+  ) %>%
+  count(combo, wt = units_added, name = "homes") %>%
+  arrange(desc(homes)) %>%
+  mutate(
+    x = row_number(),
+    n_rules = factor(str_count(combo, fixed("|")) + 1, levels = 1:4)
+  )
+
+step <- max(combos$homes) / 4
+dot_grid <- combos %>%
+  select(x, combo) %>%
+  crossing(rule = rule_levels) %>%
+  mutate(
+    on = map2_lgl(combo, rule, ~ .y %in% str_split_1(.x, fixed("|"))),
+    y = -match(rule, rule_levels) * step * 0.5 - step * 0.2
+  )
+
+rule_totals <- dot_grid %>%
+  filter(on) %>%
+  left_join(select(combos, x, homes), by = "x") %>%
+  group_by(rule, y) %>%
+  summarise(total = sum(homes), .groups = "drop") %>%
+  mutate(
+    # Horizontal bars grow leftward from x = -2, scaled to the largest total
+    xmin = -2 - 3.5 * total / max(total),
+    half = step * 0.15
+  )
+
+ggplot() +
+  geom_col(data = combos, aes(x, homes, fill = n_rules), width = 0.7) +
+  geom_text(
+    data = combos,
+    aes(x, homes, label = scales::comma(homes)),
+    vjust = -0.4,
+    size = label_size
+  ) +
+  geom_point(data = dot_grid, aes(x, y), colour = "grey80", size = 4) +
+  geom_segment(
+    data = dot_grid %>%
+      filter(on) %>%
+      group_by(x) %>%
+      summarise(ymin = min(y), ymax = max(y)),
+    aes(x = x, xend = x, y = ymin, yend = ymax),
+    linewidth = 1.2,
+    colour = "grey20"
+  ) +
+  geom_point(
+    data = filter(dot_grid, on),
+    aes(x, y),
+    colour = "grey20",
+    size = 4
+  ) +
+  geom_rect(
+    data = rule_totals,
+    aes(xmin = xmin, xmax = -2, ymin = y - half, ymax = y + half),
+    fill = "grey35"
+  ) +
+  geom_text(
+    data = rule_totals,
+    aes(x = xmin - 0.1, y = y, label = scales::comma(total)),
+    hjust = 1,
+    size = label_size
+  ) +
+  geom_text(
+    data = rule_totals,
+    aes(x = 0.4, y = y, label = rule),
+    hjust = 1,
+    size = label_size
+  ) +
+  scale_x_continuous(limits = c(-6.6, nrow(combos) + 0.5), breaks = NULL) +
+  scale_y_continuous(
+    breaks = seq(0, 2000, 500),
+    labels = scales::label_comma(),
+    expand = expansion(c(0.02, 0.08))
+  ) +
+  labs(
+    title = "Most lost homes fail more than one rule",
+    subtitle = str_c(
+      "Homes that would not be allowed, by the exact rules they fail, January 2024 to ",
+      format(permits_as_of, "%B %-d, %Y")
+    ),
+    x = NULL,
+    y = "Homes",
+    fill = "Rules failed",
+    caption = CAPTION_COE
+  ) +
+  theme_jd("light") +
+  big_titles() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom"
+  )
+```
+
+The second chart flips the question.
+In @fig-upset-union-2024-on, a bar counts the homes that fail *at least one* of the marked rules, which is what would be lost if only those rules were in force.
+
+This is the real sensitivity test.
+Some projects would probably have been redesigned to go ahead anyway, with fewer homes or more parking.
+If builders could design around one rule, would the others still block them?
+
+Mostly, no.
+Leaving out the unit cap changes nothing, and leaving out the rowhouse ban or site area changes the total by only `r scales::comma(saved_by_dropping[["Rowhouse ban"]])` and `r scales::comma(saved_by_dropping[["Site area"]])` homes respectively.
+Only parking moves the number: without it, the other three rules still block `r scales::comma(lost_without[["Parking"]])` homes, which is `r pct(lost_without[["Parking"]] / results_pick(period_levels[3], homes))` of everything permitted since 2024.
+
+::: {.callout-tip}
+## Reading the second UpSet chart
+
+The dots under a bar mark the rules in force.
+The bar counts every home that fails at least one of them, so a home can appear in several bars.
+:::
+
+```{r}
+#| label: fig-upset-union-2024-on
+#| fig-cap: "Homes in RS infill permits since January 2024 that would not be allowed if only the marked proposed rules were in force"
+#| fig-alt: "UpSet plot of homes lost since January 2024 for every combination of the four proposed rules, counting a home if it fails any rule in the combination. Bars grow as rules are added. Parking alone accounts for most of the total, and adding the rowhouse ban and unit cap raises it further, while site area adds little."
+#| fig-width: 10
+#| fig-height: 6
+rule_fails <- tests %>%
+  sf::st_drop_geometry() %>%
+  filter(period == period_levels[3], not_allowed) %>%
+  transmute(
+    homes = units_added,
+    `Unit cap` = fail_cap,
+    `Rowhouse ban` = fail_use,
+    `Site area` = fail_site,
+    Parking = fail_parking
+  )
+
+union_sets <- map(1:4, ~ combn(rule_levels, .x, simplify = FALSE)) %>%
+  list_flatten()
+
+union_bars <- tibble(rules = union_sets) %>%
+  mutate(
+    homes = map_dbl(
+      rules,
+      ~ sum(rule_fails$homes[reduce(map(.x, \(r) rule_fails[[r]]), `|`)])
+    ),
+    n_rules = factor(lengths(rules), levels = 1:4)
+  ) %>%
+  arrange(desc(homes), lengths(rules)) %>%
+  mutate(x = row_number())
+
+union_step <- max(union_bars$homes) / 4
+union_grid <- union_bars %>%
+  select(x, rules) %>%
+  crossing(rule = rule_levels) %>%
+  mutate(
+    on = map2_lgl(rules, rule, ~ .y %in% .x),
+    y = -match(rule, rule_levels) * union_step * 0.5 - union_step * 0.2
+  )
+
+ggplot() +
+  geom_col(data = union_bars, aes(x, homes, fill = n_rules), width = 0.7) +
+  geom_text(
+    data = union_bars,
+    aes(x, homes, label = scales::comma(homes)),
+    vjust = -0.4,
+    size = label_size
+  ) +
+  geom_point(data = union_grid, aes(x, y), colour = "grey80", size = 4) +
+  geom_segment(
+    data = union_grid %>%
+      filter(on) %>%
+      group_by(x) %>%
+      summarise(ymin = min(y), ymax = max(y)),
+    aes(x = x, xend = x, y = ymin, yend = ymax),
+    linewidth = 1.2,
+    colour = "grey20"
+  ) +
+  geom_point(
+    data = filter(union_grid, on),
+    aes(x, y),
+    colour = "grey20",
+    size = 4
+  ) +
+  geom_text(
+    data = distinct(union_grid, rule, y),
+    aes(x = 0.2, y = y, label = rule),
+    hjust = 1,
+    size = label_size
+  ) +
+  scale_x_continuous(limits = c(-1.5, nrow(union_bars) + 0.5), breaks = NULL) +
+  scale_y_continuous(
+    breaks = seq(0, 6000, 1000),
+    labels = scales::label_comma(),
+    expand = expansion(c(0.02, 0.08))
+  ) +
+  labs(
+    title = str_glue(
+      "Without parking, the other rules still block {scales::comma(lost_without[['Parking']])} homes"
+    ),
+    subtitle = str_c(
+      "Homes failing at least one of the marked rules, January 2024 to ",
+      format(permits_as_of, "%B %-d, %Y")
+    ),
+    x = NULL,
+    y = "Homes",
+    fill = "Rules in set",
+    caption = CAPTION_COE
+  ) +
+  theme_jd("light") +
+  big_titles() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom"
+  )
+```
+
+### Checking the parking assumption against pre-2020 permits {#sec-parking-check}
+
+The parking test is the least certain part of the analysis, so I checked it.
+Before July 2, 2020, every permit had to meet the parking minimums that the province now wants back.
+So a good assumption should pass almost all of the `r scales::comma(backtest_total)` permits issued from 2015 to June 2020.
+Any permit it fails is a false positive: a permit that was legal then, but that my test would reject.
+
+The simplest assumption is the City staff figure of `r parking_per_home` spaces per home, from their [study of parking provision](https://pub-edmonton.escribemeetings.com/filestream.ashx?DocumentId=312808).
+It fails `r pct(false_flags_at(0))` of the homes in those permits, so it is far too harsh.
+
+Instead, I assume every site has room for at least a fixed number of spaces, since the width of a lot limits how many spaces it can fit, no matter the number of homes.
+A floor of 3 spaces per site still fails `r pct(false_flags_at(3))` of homes.
+A floor of 4 fails only `r backtest_flagged` permits (`r pct(results_pick(period_levels[1], lost_share))` of homes), all of them eight-home rowhouses that fail on parking.
+Going up to 5 doesn't change this and barely changes the number of homes lost since 2020, as @tbl-backtest shows, so I use `r parking_site_min` spaces per site, or `r parking_per_home` per home where that is more.
+
+If anything, four is generous.
+If you disagree, the "all but parking" bar in @fig-upset-union-2024-on shows where that leads: the other three rules alone still block `r scales::comma(lost_without[["Parking"]])` homes since 2024.
+
+I also tried using the permit descriptions, which sometimes mention a garage.
+They aren't reliable: most pre-2020 backyard houses, which needed a space, never mention one, and a parking pad or a garage built on its own permit doesn't show up at all.
+
+```{r}
+#| label: tbl-backtest
+#| tbl-cap: "Parking assumption: false positives in the pre-2020 check and homes lost since July 2020"
+sensitivity %>%
+  gt(rowname_col = "rule") %>%
+  cols_label(
+    false_flags = "False positives",
+    lost = "Homes lost since July 2020",
+    lost_share = "Share lost since July 2020"
+  ) %>%
+  fmt_percent(c(false_flags, lost_share), decimals = 1) %>%
+  fmt_integer(lost) %>%
+  tab_header("Parking supply assumed per site") %>%
+  tab_stubhead("Rule") %>%
+  tab_footnote(
+    str_glue(
+      "Per-site rules also assume {parking_per_home} spaces per home where that is more."
+    ),
+    locations = cells_stubhead()
+  ) %>%
+  opt_stylize_jd(mode = "light") %>%
+  finalize_gt(source = CAPTION_COE)
+```
+
+## Conclusion
+
+If the proposed rules had applied since July 2020, `r pct(results_pick(since_oop, lost_share))` of the infill homes permitted on RS land could not have been built as permitted, including `r pct(results_pick(period_levels[3], lost_share))` of those permitted since 2024.
+Fiveplex to eightplex rowhouses take most of the hit, and parking minimums are the biggest single reason.
+However, the rules are so restrictive that applying any subset of them would kill a significant number of homes.
+The mature neighbourhoods would have lost the most homes, which would have undone much of the progress toward balancing growth between infill and new suburbs.
+
+City Council will consider the amendments at a public hearing on January 21.
+If you want to fight back against the zoning rollback:
+
+-   **Speak at the public hearing:** Registration to speak or send written comments opens on December 31. Check the City of Edmonton's website for how to register.
+
+-   **Get involved:** Join [**Grow Together Edmonton**](https://www.growtogetheryeg.com/) for updates on advocating for housing choice and help with speaking at the public hearing. We'll notify you when registration opens and send you instructions on how the public hearing works.
