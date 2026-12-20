@@ -123,6 +123,8 @@ options(
 
 Posts using the `cmhc` package pass the `CMHC_CACHE_PATH` env var explicitly, e.g. `get_cmhc_geography(level = "ZONE", base_directory = path.expand(Sys.getenv("CMHC_CACHE_PATH")))`.
 
+**Check jdawangHelpers before writing any data code.** Before writing code that parses, cleans, fetches, caches or matches data, run `Rscript -e 'library(jdawangHelpers); ls("package:jdawangHelpers")'` from the post directory and read the source of any function that might already do it (`print(body(jdawangHelpers::fn))`). In particular, never hand-write legal-description parsing or keys, cache lookups for the property or assessment rolls (`list.files(...)` plus `readRDS()`), nearest-parcel matching, or permit-to-parcel joins: use `parse_edmonton_legal()`, `get_edmonton_property_information()`, `get_edmonton_assessment_history()` and `match_permits_to_parcels()`. If the helper is almost right, extend it in the jdawangHelpers repo rather than copying it into a post.
+
 ### Key exports
 
 **Themes**
@@ -143,12 +145,20 @@ Posts using the `cmhc` package pass the `CMHC_CACHE_PATH` env var explicitly, e.
 - `add_edmonton_project_type(bp)` — classify permits into project type categories
 - `add_edmonton_suite_info(bp)` — extract secondary suite counts and backyard home flags
 
+**Property and assessment rolls** (parcel data: lot size, zoning, legal description, coordinates)
+- `get_edmonton_property_information(cache_dir, ...)` — the City's current Property Information roll (Socrata `dkk9-cj3x`), cached by column set and fetch date
+- `get_edmonton_assessment_history(cache_dir, years, ...)` — historical assessment rolls (Socrata `qi6a-xuwt`), cached per year
+- `match_permits_to_parcels(permits, parcels)` — attach a parcel `account_number` to each permit by legal description, then location within 25 m, then address. Use it for lot size, zoning or assessed value lookups.
+- `parse_edmonton_legal(x)`, `edmonton_legal_key(plan, block, lot)`, `edmonton_parent_lot_key(x)` — parse permit and roll legal descriptions into comparable keys
+- `parse_edmonton_address(x)`, `fix_edmonton_neighbourhood_name(x)` — address and neighbourhood name cleaning
+
 **Neighbourhood classification**
 - `add_edmonton_neighbourhood_type(bp)` — classify permits as Downtown/Mature/Between mature and Henday/Outside Henday (uses bundled `mature_neighbourhood` and `henday` spatial datasets)
 
 **Transit**
 - `load_edmonton_transit_stops(gtfs_path, ...)` — load Edmonton LRT stops from a GTFS zip
 - `add_transit_distance(data, transit_stops)` — add `distance_from_lrt` column (km)
+- `get_edmonton_frequent_bus_stops(gtfs_path, ...)` — frequent bus stops (routes 1–9, 15-minute headways); `add_frequent_bus_distance()`, `add_frequent_transit_distance()` and the `layers_*_ecdf()` / `add_*_ecdf_by_distance()` helpers build on it
 - `make_transit_buffers(transit_stops, radii_km)` — concentric buffer rings around stops
 - `add_ecdf_by_distance(data, group_var, weight_var)` — compute weighted ECDF by transit distance
 
