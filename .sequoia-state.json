@@ -191,6 +191,12 @@
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3n4lx5lacg52z",
       "lastPublished": "2026-12-14T03:33:48.469Z",
       "slug": "blog/2026/rent-going-down"
+    },
+    "_sequoia/content/blog/2026/rs-zone-amendments/index.md": {
+      "contentHash": "5f43c5fbf6472e7f31e4f890454eca4dafe71ab061011e1bdc9638812dac23a8",
+      "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3n54kbrj7pq2d",
+      "lastPublished": "2026-12-20T17:27:53.874Z",
+      "slug": "blog/2026/rs-zone-amendments"
     }
   },
   "publication": {
