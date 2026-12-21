@@ -1,0 +1,490 @@
+---
+title: "Zoning rollback scenario explorer"
+description: "Edmonton's proposed RS amendments would have blocked 57.5% of the homes in backyard house and plex permits on RS land since July 2020. Change the transit areas, rowhouse ban, unit cap, site area or parking rules and see how many homes your version saves."
+date: "2026-12-20"
+date-modified: "2026-12-20"
+categories: [housing, edmonton, zoning, map, dashboard]
+page-layout: full
+body-classes: rs-scenarios-page
+toc: false
+repo-actions: false
+comments: false
+image: thumbnail.jpg
+image-alt: "Charts from the zoning rollback scenario explorer showing how many homes the proposed RS amendments block and what still blocks them."
+css: rs-scenarios.css
+resources:
+  - "*.json"
+  - "*.geojson"
+  - "rules.js"
+  - "rs-map.js"
+  - "export-card.js"
+---
+
+```{=html}
+<!--
+  This page has NO R code chunks on purpose: CI has no R, so it renders from the
+  committed JSON in this directory. Regenerate that data with
+  `cd projects/rs-rollback-scenarios/_build && Rscript build_data.R`.
+  The rules live in rules.js and are checked against the blog post by
+  _build/check_engine.mjs. Keep every OJS cell that builds the map free of inputs,
+  or the map is rebuilt on every click.
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.0/dist/maplibre-gl.css" integrity="sha384-uTttxo/aOKbdE5RlD/SPzSDoDmNvGlUYPjONi2MN/b7c9HPSvW07OIuyP7uL6jxK" crossorigin="anonymous">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.0/dist/maplibre-gl.js" integrity="sha384-5+cfbwT0iiub6VsQAdn6yz16nr6sDiQoHx6tm4O8OVYXHYOxcffFmCJBL0dgdvGp" crossorigin="anonymous"></script>
+```
+
+Start from the City's proposed RS amendments, change any rule on the left, and see how many past homes your version would have blocked or saved. [How to use this](#how-to-use-this)
+
+```{ojs}
+//| echo: false
+//| output: false
+import { score, summarize, bridge, outcomes, coverage, landShares, LAND_CATEGORIES, PROPOSED, OPTIONS, OOP_START, encodeScenario, decodeScenario } from "./rules.js"
+import { exportScenario, canShareFiles } from "./export-card.js"
+import { createPermitMap, createLandMap, COLOURS, LAND_COLOURS, fmt, plural } from "./rs-map.js"
+
+d = FileAttachment("permits.json").json()
+codes = FileAttachment("parcel-codes.json").json()
+landCells = FileAttachment("land-cells.geojson").json()
+cellProps = landCells.features.map((f) => f.properties)
+files = ({
+  "rs-land.geojson": await FileAttachment("rs-land.geojson").url(),
+  "lrt-lines.geojson": await FileAttachment("lrt-lines.geojson").url(),
+  "lrt.geojson": await FileAttachment("lrt.geojson").url(),
+  "fbus-lines.geojson": await FileAttachment("fbus-lines.geojson").url()
+})
+
+// "light" or "dark", following the site's colour toggle
+theme = Generators.observe((notify) => {
+  const get = () => (document.body.classList.contains("quarto-dark") ? "dark" : "light");
+  notify(get());
+  const mo = new MutationObserver(() => notify(get()));
+  mo.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  return () => mo.disconnect();
+})
+```
+
+::::: {.panel-sidebar}
+
+```{ojs}
+//| echo: false
+viewof scenario = {
+  const state = { ...PROPOSED, ...decodeScenario(location.hash) };
+  const opts = (values, labels) => values.map((v, i) => `<option value="${v}">${labels[i]}</option>`).join("");
+  const radii = opts(OPTIONS.lrtR, ["400 m", "600 m", "800 m"]);
+  const form = document.createElement("form");
+  form.className = "rs-form";
+  form.autocomplete = "off";
+  form.innerHTML = `
+    <fieldset>
+      <legend>Permits since</legend>
+      <select data-k="from" aria-label="Permits since">
+        ${opts(OPTIONS.from, ["July 2020 (parking minimums removed)", "January 2024 (RS zone took effect)"])}
+      </select>
+    </fieldset>
+
+    <fieldset>
+      <legend>What counts as a transit area?</legend>
+      <p class="rs-hint">In transit areas, suites and backyard houses need no parking, and rowhouses and apartments need less. The proposed amendments use LRT stations (open and under construction), the former transit avenues and the former Main Streets overlay.</p>
+      <div class="rs-row"><label><input type="checkbox" data-k="lrt"> LRT stations within</label>
+        <select data-k="lrtR" aria-label="LRT radius">${radii}</select></div>
+      <label class="rs-sub"><input type="checkbox" data-k="future"> Include stations under construction</label>
+      <label><input type="checkbox" data-k="ta"> Former transit avenues (150 m)</label>
+      <label><input type="checkbox" data-k="ms"> Former Main Streets overlay</label>
+      <div class="rs-row rs-new"><label><input type="checkbox" data-k="fstops"> Frequent bus stops within</label>
+        <select data-k="fR" aria-label="Frequent bus stop radius">${radii}</select></div>
+      <label class="rs-new"><input type="checkbox" data-k="froutes"> Frequent bus routes (150 m)</label>
+      <div class="rs-row rs-new"><label><input type="checkbox" data-k="nc"> City Plan nodes and corridors:</label>
+        <select data-k="ncMin" aria-label="Which nodes and corridors">${opts(OPTIONS.ncMin, ["all", "primary corridors, major nodes, Centre City"])}</select></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Rules</legend>
+      <label><input type="checkbox" data-k="ban"> Rowhouse and apartment ban (outside the former RF3 areas)</label>
+      <label class="rs-sub"><input type="checkbox" data-k="rowTransit"> Allow rowhouses and apartments in transit areas (no unit cap)</label>
+      <div class="rs-row"><span>Unit cap</span>
+        <select data-k="cap" aria-label="Unit cap">${opts(OPTIONS.cap, ["6 homes", "none"])}</select></div>
+      <div class="rs-row"><span>Lot area per principal dwelling</span>
+        <select data-k="site" aria-label="Lot area per principal dwelling">${opts(OPTIONS.site, ["150 m²", "100 m²", "no minimum"])}</select></div>
+      <p class="rs-hint">Suites and backyard houses are not counted.</p>
+      <label><input type="checkbox" data-k="parking"> Parking minimums</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Assumptions</legend>
+      <label><input type="checkbox" data-k="redesign"> Redesign blocked projects to the most homes the rules allow</label>
+    </fieldset>
+
+    <div class="rs-actions">
+      <button type="button" data-act="reset">Reset to proposed</button>
+      <button type="button" data-act="copy">Copy link</button>
+    </div>`;
+
+  const controls = [...form.querySelectorAll("[data-k]")];
+  const write = () => {
+    for (const el of controls) {
+      const k = el.dataset.k;
+      state[k] = el.type === "checkbox" ? el.checked : Number(el.value);
+    }
+    // Sub-options only matter when their parent is on
+    const off = { lrtR: !state.lrt, future: !state.lrt, fR: !state.fstops, ncMin: !state.nc, rowTransit: !state.ban };
+    for (const el of controls) if (el.dataset.k in off) el.disabled = off[el.dataset.k];
+    form.value = { ...state };
+    const h = encodeScenario(state);
+    history.replaceState(null, "", h ? `#${h}` : location.pathname + location.search);
+  };
+  const read = () => {
+    for (const el of controls) {
+      const v = state[el.dataset.k];
+      if (el.type === "checkbox") el.checked = v; else el.value = String(v);
+    }
+  };
+  read();
+  write();
+  form.addEventListener("input", write);
+  form.addEventListener("submit", (e) => e.preventDefault());
+  form.querySelector("[data-act=reset]").addEventListener("click", () => {
+    Object.assign(state, PROPOSED);
+    read();
+    form.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const copy = form.querySelector("[data-act=copy]");
+  copy.addEventListener("click", async () => {
+    const h = encodeScenario(state);
+    try { await navigator.clipboard.writeText(location.origin + location.pathname + location.search + (h ? `#${h}` : "")); copy.textContent = "Copied"; } catch { copy.textContent = "Copy failed"; }
+    setTimeout(() => (copy.textContent = "Copy link"), 1500);
+  });
+  return form;
+}
+```
+
+```{ojs}
+//| echo: false
+exportButtons = {
+  const wrap = document.createElement("div");
+  wrap.className = "rs-actions rs-export";
+  const mk = (label, share) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.textContent = "Saving…";
+      try {
+        await exportScenario({ scenario, sum, baseSum, saved, cov, covBase, br: bridge(d, scenario, result, baseline), theme,
+          asOf: new Date(`${d.meta.as_of}T12:00:00`).toLocaleDateString("en-CA", { month: "long", day: "numeric", year: "numeric" }),
+          url: location.origin + location.pathname + location.search + location.hash }, { share });
+        b.textContent = "Done";
+      } catch { b.textContent = "Failed"; }
+      setTimeout(() => { b.textContent = label; b.disabled = false; }, 1500);
+    });
+    return b;
+  };
+  wrap.append(mk("Export image", false));
+  if (canShareFiles()) wrap.append(mk("Share…", true));
+  return wrap;
+}
+```
+
+:::::
+
+::::: {.panel-fill}
+
+```{ojs}
+//| echo: false
+result = score(d, scenario)
+baseline = score(d, { ...PROPOSED, from: scenario.from })
+out = outcomes(d, result, baseline)
+sum = summarize(d, result)
+baseSum = summarize(d, baseline)
+saved = baseSum.totalLost - sum.totalLost
+cov = coverage(codes, scenario)
+covBase = coverage(codes, PROPOSED)
+pct = (x, digits = 1) => (100 * x).toFixed(digits) + "%"
+sign = saved > 0 ? "+" : saved < 0 ? "−" : ""
+savedNote = saved > 0 ? `${pct(saved / baseSum.totalLost)} of the ${fmt(baseSum.totalLost)} homes the proposal blocks`
+  : saved < 0 ? `Blocks ${fmt(-saved)} more homes than the proposal`
+  : "No change from the proposal"
+since = scenario.from === OOP_START ? "July 2020" : "January 2024"
+```
+
+```{ojs}
+//| echo: false
+// One persistent live region, so screen readers announce updates to its text
+statusRegion = html`<div class="visually-hidden" role="status" aria-live="polite"></div>`
+```
+
+```{ojs}
+//| echo: false
+//| output: false
+statusRegion.textContent = `${fmt(sum.totalLost)} of ${fmt(sum.totalHomes)} homes blocked since ${since}. ${savedNote}. ${pct(cov.transit / cov.total)} of RS parcels in a transit area.`
+```
+
+```{ojs}
+//| echo: false
+html`<div class="rs-tiles">
+  <div class="rs-tile">
+    <div class="rs-tile-label">Blocked homes</div>
+    <div class="rs-tile-value rs-bad">${fmt(sum.totalLost)} <span class="rs-tile-share">${pct(sum.totalLost / sum.totalHomes)}</span></div>
+    <div class="rs-tile-sub">of ${fmt(sum.totalHomes)} homes permitted since ${since}</div>
+  </div>
+  <div class="rs-tile">
+    <div class="rs-tile-label">Homes saved vs. the proposed amendments</div>
+    <div class="rs-tile-value ${saved > 0 ? "rs-good" : saved < 0 ? "rs-bad" : ""}">${sign}${fmt(Math.abs(saved))}</div>
+    <div class="rs-tile-sub">${savedNote}</div>
+  </div>
+  <div class="rs-tile">
+    <div class="rs-tile-label">RS parcels in a transit area</div>
+    <div class="rs-tile-value">${pct(cov.transit / cov.total)}</div>
+    <div class="rs-tile-sub">${pct(covBase.transit / covBase.total)} under the proposal</div>
+  </div>
+</div>`
+```
+
+::: {.panel-tabset}
+
+## Permits
+
+```{ojs}
+//| echo: false
+permitContainer = html`<div class="rs-map" role="region" aria-label="Map of RS infill permits"></div>`
+```
+
+```{ojs}
+//| echo: false
+permitLegend = {
+  const c = COLOURS[theme];
+  return html`<div class="rs-legend">${[
+    [c.allowed, "Allowed"],
+    [c.saved, "Saved: more homes allowed than under the proposed amendments"],
+    [c.lost, "Blocked"]
+  ].map(([col, t]) => html`<span class="rs-key"><span class="rs-dot" style="background:${col}"></span>${t}</span>`)}
+    <span class="rs-key rs-muted">Dot size = homes. Click a dot for details.</span></div>`;
+}
+```
+
+## RS land
+
+```{ojs}
+//| echo: false
+landContainer = html`<div class="rs-map" role="region" aria-label="Map of RS land by rowhouse permission and parking minimum"></div>`
+```
+
+```{ojs}
+//| echo: false
+landLegend = {
+  const shares = landShares(cellProps, scenario);
+  const ramp = LAND_COLOURS[theme];
+  const items = LAND_CATEGORIES.map((label, k) => ({ label, k, ha: shares.ha[k], parcels: shares.parcels[k] })).filter((x) => x.ha > 0);
+  return html`<div class="rs-legend rs-legend-land">${items.map((x) => html`<span class="rs-key"><span class="rs-swatch" style="background:${ramp[x.k]}"></span>${x.label}
+    <span class="rs-muted">${pct(x.ha / shares.totalHa)} of RS land · ${plural(x.parcels, "parcel")}</span></span>`)}
+    <span class="rs-key rs-muted">Darker = more restrictive. Transit areas follow the scenario. Click an area for details.</span></div>`;
+}
+```
+
+:::
+
+```{ojs}
+//| echo: false
+//| output: false
+// Both maps are built once: these cells must not reference any input, or the maps
+// are rebuilt on every click. Updates happen in the cells after them.
+permitView = {
+  const m = createPermitMap(permitContainer, document.body.classList.contains("quarto-dark") ? "dark" : "light", d, files);
+  invalidation.then(() => m.destroy());
+  return m;
+}
+landView = {
+  const m = createLandMap(landContainer, document.body.classList.contains("quarto-dark") ? "dark" : "light", landCells, files);
+  invalidation.then(() => m.destroy());
+  return m;
+}
+// A map in a hidden tab has no size: when a tab is shown, resize its map and
+// carry the other map's position and zoom over
+tabSync = {
+  const paneOf = (v) => v.map.getContainer().closest(".tab-pane")?.id;
+  const onShown = (ev) => {
+    const id = (ev.target.dataset.bsTarget || ev.target.getAttribute("href") || "").replace("#", "");
+    const shown = [permitView, landView].find((v) => paneOf(v) === id);
+    if (!shown) return;
+    const other = shown === permitView ? landView : permitView;
+    shown.map.resize();
+    shown.map.jumpTo({ center: other.map.getCenter(), zoom: other.map.getZoom() });
+  };
+  document.addEventListener("shown.bs.tab", onShown);
+  invalidation.then(() => document.removeEventListener("shown.bs.tab", onShown));
+}
+mapTheme = { permitView.setTheme(theme); landView.setTheme(theme); }
+permitUpdate = permitView.update({ scenario, result, out })
+landUpdate = landView.update({ scenario })
+```
+
+:::::
+
+## Which rules block homes, and which changes save them
+
+```{ojs}
+//| echo: false
+// Two charts side by side on wide screens, stacked on narrow ones
+// (the grid in rs-scenarios.css switches to two columns at 696 px)
+fullWidth = Math.max(320, width - 48)
+halfWidth = fullWidth >= 696 ? Math.floor((fullWidth - 16) / 2) : fullWidth
+
+bridgeChart = {
+  const c = COLOURS[theme];
+  const br = bridge(d, scenario, result, baseline);
+  const TOP = 5;
+  const stillTop = br.still.slice(0, TOP);
+  const rest = br.still.slice(TOP);
+  if (rest.length) stillTop.push({ label: "Other combinations", homes: rest.reduce((n, x) => n + x.homes, 0), permits: rest.reduce((n, x) => n + x.permits, 0) });
+  const rows = [];
+  const header = (label) => rows.push({ key: `h:${label}`, label: label.toUpperCase(), header: true });
+  const none = (label) => rows.push({ key: `n:${label}`, label: "None", none: true });
+  rows.push({ key: "proposal", label: "Blocked by the proposed amendments", x1: 0, x2: br.proposalBlocked, text: fmt(br.proposalBlocked), kind: "total", homes: br.proposalBlocked });
+  let cursor = br.proposalBlocked;
+  header("Added back by");
+  if (!br.added.length) none("added");
+  for (const g of br.added) {
+    rows.push({ key: `a:${g.label}`, label: g.label, x1: cursor - g.homes, x2: cursor, text: `−${fmt(g.homes)}`, kind: "added", ...g });
+    cursor -= g.homes;
+  }
+  header("Newly blocked by");
+  if (!br.newly.length) none("newly");
+  for (const g of br.newly) {
+    rows.push({ key: `u:${g.label}`, label: g.label, x1: cursor, x2: cursor + g.homes, text: `+${fmt(g.homes)}`, kind: "lost", ...g });
+    cursor += g.homes;
+  }
+  header("Still blocked by");
+  if (!stillTop.length) none("still");
+  let at = 0;
+  for (const g of stillTop) {
+    rows.push({ key: `s:${g.label}`, label: g.label, x1: at, x2: at + g.homes, text: fmt(g.homes), kind: "lost", ...g });
+    at += g.homes;
+  }
+  rows.push({ key: "total", label: "Still blocked", x1: 0, x2: br.stillTotal, text: fmt(br.stillTotal), kind: "total", homes: br.stillTotal });
+  const bars = rows.filter((r) => r.x2 !== undefined);
+  const marginLeft = Math.min(fullWidth * 0.5, 14 + 7.5 * Math.max(...rows.map((r) => r.label.length)));
+  // Long labels are cut to fit the margin (the full text is in each bar's tooltip)
+  const maxChars = Math.floor((marginLeft - 14) / 7.5);
+  const clip = (t) => (t.length > maxChars ? t.slice(0, maxChars - 1) + "…" : t);
+  const labelOf = new Map(rows.map((r) => [r.key, clip(r.label)]));
+  const fill = { total: c.lost, lost: c.lost, added: c.saved };
+  const max = Math.max(br.proposalBlocked, cursor, 1);
+  return Plot.plot({
+    title: "Which homes the scenario adds back, and what still blocks the rest",
+    subtitle: "Each home counts once: under the change that added it back, or the exact rules that still block it. The top bars step down from the proposal's total; the bottom bars split what is still blocked.",
+    width: fullWidth,
+    height: 70 + rows.length * 30,
+    marginLeft,
+    marginRight: 60,
+    marginBottom: 40,
+    style: { background: "transparent", color: "inherit", fontSize: "14px" },
+    x: { label: "Homes", grid: true, ticks: 6, domain: [0, max], tickFormat: (v) => v.toLocaleString("en-CA") },
+    y: { label: null, domain: rows.map((r) => r.key), tickFormat: (k) => labelOf.get(k), tickSize: 0 },
+    marks: [
+      Plot.barX(bars, { x1: "x1", x2: "x2", y: "key", fill: (r) => fill[r.kind], fillOpacity: (r) => (r.kind === "lost" ? 0.75 : 1),
+        stroke: c.ring, strokeWidth: 1.5, insetTop: 3, insetBottom: 3, rx: 2, tip: { fill: theme === "dark" ? "#2b2b2b" : "#ffffff", stroke: theme === "dark" ? "#777" : "#bbb" },
+        title: (r) => `${r.label}\n${fmt(r.homes)} homes${r.permits ? ` in ${fmt(r.permits)} permits` : ""}` }),
+      Plot.text(bars, { x: "x2", y: "key", text: "text", dx: 5, textAnchor: "start" }),
+      Plot.ruleX([0])
+    ]
+  });
+}
+
+typeChart = {
+  const c = COLOURS[theme];
+  const types = d.meta.types;
+  const agg = types.map(() => ({ allowed: 0, saved: 0, lost: 0 }));
+  for (let i = 0; i < d.homes.length; i++) {
+    if (!result.counted[i]) continue;
+    const a = agg[d.type[i]];
+    const kept = result.kept[i];
+    const gained = Math.max(0, kept - baseline.kept[i]);
+    a.allowed += kept - gained;
+    a.saved += gained;
+    a.lost += d.homes[i] - kept;
+  }
+  const data = types.flatMap((t, j) => [
+    { type: t, outcome: "Allowed", homes: agg[j].allowed },
+    { type: t, outcome: "Saved by this scenario", homes: agg[j].saved },
+    { type: t, outcome: "Blocked", homes: agg[j].lost }
+  ]);
+  return Plot.plot({
+    title: "Homes by project type",
+    width: halfWidth,
+    height: 260,
+    marginLeft: 150,
+    marginBottom: 40,
+    style: { background: "transparent", color: "inherit", fontSize: "14px" },
+    x: { label: "Homes", grid: true, ticks: 6, tickFormat: (v) => v.toLocaleString("en-CA") },
+    y: { label: null, domain: types },
+    color: { domain: ["Allowed", "Saved by this scenario", "Blocked"], range: [c.allowed, c.saved, c.lost], legend: true },
+    marks: [
+      Plot.barX(data.filter((r) => r.homes > 0), { x: "homes", y: "type", fill: "outcome", insetTop: 4, insetBottom: 4, stroke: c.ring, strokeWidth: 1.5, rx: 2, tip: { fill: theme === "dark" ? "#2b2b2b" : "#ffffff", stroke: theme === "dark" ? "#777" : "#bbb" },
+        title: (r) => `${r.type}\n${r.outcome}: ${fmt(r.homes)} homes` }),
+      Plot.ruleX([0])
+    ]
+  });
+}
+
+coverageChart = {
+  const c = COLOURS[theme];
+  const data = [
+    { measure: "In a transit area", who: "Proposed amendments", v: covBase.transit / covBase.total },
+    { measure: "In a transit area", who: "This scenario", v: cov.transit / cov.total },
+    { measure: "Rowhouses allowed", who: "Proposed amendments", v: covBase.rowhouses / covBase.total },
+    { measure: "Rowhouses allowed", who: "This scenario", v: cov.rowhouses / cov.total }
+  ];
+  return Plot.plot({
+    title: "Share of RS parcels",
+    width: halfWidth,
+    height: 300,
+    marginLeft: 150,
+    marginBottom: 40,
+    style: { background: "transparent", color: "inherit", fontSize: "14px" },
+    x: { label: null, grid: true, domain: [0, 1], tickFormat: (v) => `${Math.round(v * 100)}%` },
+    fy: { label: null, domain: ["In a transit area", "Rowhouses allowed"] },
+    y: { axis: null, domain: ["Proposed amendments", "This scenario"] },
+    color: { domain: ["Proposed amendments", "This scenario"], range: [c.proposed, c.scenario], legend: true },
+    marks: [
+      Plot.barX(data, { x: "v", y: "who", fy: "measure", fill: "who", insetTop: 2, insetBottom: 2, rx: 2, tip: { fill: theme === "dark" ? "#2b2b2b" : "#ffffff", stroke: theme === "dark" ? "#777" : "#bbb" },
+        title: (r) => `${r.measure}\n${r.who}: ${pct(r.v)} of RS parcels` }),
+      Plot.text(data, { x: "v", y: "who", fy: "measure", text: (r) => pct(r.v), dx: 4, textAnchor: "start", fontSize: 14 }),
+      Plot.ruleX([0])
+    ]
+  });
+}
+
+html`<div class="rs-bridge">${bridgeChart}</div><div class="rs-charts">${typeChart}${coverageChart}</div>`
+```
+
+```{ojs}
+//| echo: false
+//| output: false
+// Fill the data date and the left-out count from the data itself
+{
+  document.getElementById("rs-left-out").textContent = d.meta.left_out;
+  document.getElementById("rs-as-of").textContent = new Date(`${d.meta.as_of}T12:00:00`).toLocaleDateString("en-CA", { month: "long", day: "numeric", year: "numeric" });
+}
+```
+
+## How to use this
+
+-   Everything starts as the City's proposed amendments, so the numbers match the [backtest](../../blog/2026/rs-zone-amendments/index.qmd): applied to every backyard house and plex permitted on RS land since July 2020, they would have blocked 5,967 of 10,375 homes (57.5%).
+-   Tick **frequent bus stops** or **frequent bus routes** to treat the frequent bus network (routes 1 to 9, every 15 minutes or better) like LRT stations or transit avenues. Suites and backyard houses in those areas need no parking, and rowhouses and apartments get the lower rates where they are allowed.
+-   The **Permits** tab shows each permit: blue dots are allowed, green dots are permits where your scenario allows more homes than the proposal, and orange dots are blocked. Dots are sized by the number of homes; click one for details.
+-   The **RS land** tab shows the land itself, coloured as in the [post's map](../../blog/2026/rs-zone-amendments/index.qmd): where rowhouses are allowed and how much parking each area needs. It redraws as you change the transit areas and rules.
+-   The **chart under the maps** starts at the homes the proposal would block, takes away the homes your changes add back (grouped by the change that made each one pass), adds any homes your changes newly block, and ends at what is still blocked, split by the rules each home fails. Use it to see which rule to relax next.
+-   **Export image** saves a card with your rules and results as a PNG; on phones, **Share…** opens the share sheet.
+-   The address bar keeps your scenario, so you can copy the link and share it.
+
+::: {.callout-note collapse="true"}
+## Method and caveats
+
+-   **Same test as the post.** Each permit is tested against four proposed rules: the rowhouse ban, the unit cap, minimum site area (permits from 2024 on only, because the site-area rule started with the RS zone; lot sizes come from the City's assessment roll) and parking. The parking test assumes each site provides at least 4 spaces, or 0.48 per home if that is more. The [post](../../blog/2026/rs-zone-amendments/index.qmd) explains and backtests that assumption.
+-   **Transit areas** are measured from each permit's location: LRT stations (including those under construction), the former transit avenues and Main Streets area, the frequent bus network (routes 1 to 9, buses every 15 minutes or better, from the November 9, 2023 schedule), and the City Plan's nodes and corridors.
+-   **Allow rowhouses and apartments in transit areas** treats them like those in the former RF3 areas: allowed, uncapped, but still needing the minimum lot area per principal dwelling. Parking rates do not change. The former RMH areas (Lee Ridge and Dunluce) stay single detached only unless both the rowhouse ban and the unit cap are off. The option only applies while the ban is on.
+-   **Redesign** keeps a blocked project at the most homes (duplex, suites and backyard houses) that the cap and parking allow, as in the post's redesign section. Most of these projects would probably not be viable at that size, so treat it as a best case.
+-   **Bridge groups:** "Larger transit area (less parking)" means the permit now sits in a transit area, where the parking minimums are lower or zero. "Smaller transit area (more parking)" is the reverse: the permit has dropped out of a transit area and now fails the higher parking minimum. "Rowhouses in transit areas" also covers unit cap relief for rowhouses there. Redesigned homes are grouped as "Redesigned" whichever rule changes helped.
+-   **Not tested:** height rules. **Left out:** <span id="rs-left-out">40</span> permits that could not be matched to RS land.
+-   Includes permits issued through <span id="rs-as-of">December 5, 2026</span>. Data: [City of Edmonton Open Data](https://data.edmonton.ca/). Basemap: [OpenFreeMap](https://openfreemap.org/) © OpenMapTiles © OpenStreetMap contributors.
+:::

@@ -3,6 +3,7 @@ title: "Projects"
 listing:
   contents:
     - projects/infill-dashboard/index.qmd
+    - projects/rs-rollback-scenarios/index.qmd
   sort: "date desc"
   type: grid
   categories: false

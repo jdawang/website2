@@ -182,6 +182,18 @@ A standalone interactive page (not a blog post): MapLibre GL JS in plain HTML/JS
 - **Never name an output directory `data`.** `.gitignore` has a bare `data/` that matches at any depth, and Quarto ignores `.gitignore`, so it would render locally and ship a blank map. Check with `git check-ignore -v projects/infill-dashboard/*` (expect no output).
 - Front-end fetches the JSON, so it must be listed under `resources:` in the page front matter. All page CSS is scoped to `#jd-app` / `body.infill-map-page`.
 
+## Zoning rollback scenario explorer (`projects/rs-rollback-scenarios/`)
+
+Interactive companion to `blog/2026/rs-zone-amendments`: readers change the transit areas (including the frequent bus network and City Plan nodes and corridors), the rowhouse ban, unit cap, site area, parking and a redesign option, and see homes lost and saved against the proposed amendments. Two tabs hold two separate maps: **Permits** (each permit allowed, saved or lost) and **RS land** (the post's land categories, recoloured live from `land-cells.geojson`). It is the repo's first **Quarto OJS** page (`index.qmd` has only `{ojs}` cells, **no R chunks**, so CI needs no R). Listed on `projects.qmd`.
+
+- `_build/build_data.R` (own renv) copies the post's permit pipeline and, instead of one fixed transit area, records each permit's distance to every kind of transit. It asserts the post's published totals (10,375 homes, 18,002 former RF3 parcels), so bump `EXPECT_*` when you deliberately refresh permits. Run `cd projects/rs-rollback-scenarios/_build && EDMONTON_BP_CACHE_PATH=~/edmonton-bp-cache Rscript build_data.R`. It reads the post's `layers/`, so refresh those first with the post's `_get_layers.R`.
+- `rules.js` is a JS port of `test_permits()` and `redesign_permits()` in the post. **Keep them in step**: `deno run --allow-read _build/check_engine.mjs` (Quarto bundles deno at `/opt/quarto/bin/tools/*/deno`) re-runs the post's published numbers (5,967 lost, 4,626 parking alone, 2,415 redesigned, 4,208 all but parking, and the land category shares and parcel counts of its `tbl-categories`) and must pass. `landCategory()` colours the land map and counts the parcel coverage, so the two always agree.
+- `rs-map.js` copies the basemap plumbing from the infill dashboard rather than sharing it. In `index.qmd` the cells that build the maps must reference no inputs (each is built once; separate cells update them), or the maps are rebuilt on every click. A map in a hidden tab has no size, so the `tabSync` cell resizes a map and copies the other map's camera when its tab is shown.
+- GeoJSON written by GDAL can contain geometry collections with line fragments, which MapLibre won't draw as fills: `write_polygons()` in `build_data.R` rewrites every polygon file as plain MultiPolygons. Layer filters must be real expressions (`['==', ['get', 'x'], 1]`); `['==', 1, 0]` reads as an invalid legacy filter and the layer silently never gets added.
+- Outcome colours reuse the infill dashboard's validated CVD-safe map hues (blue allowed, green saved, orange lost).
+- `export-card.js` draws the Export image / Share card (1200x630 PNG at 2x) on a canvas. `describeChanges()` there must gain a line whenever a new option is added to `PROPOSED` in `rules.js`.
+- Never name an output directory `data` (see the infill dashboard note).
+
 ## standard.site publishing (AT Protocol)
 
 Posts are mirrored to the ATmosphere as `site.standard.document` records with the
