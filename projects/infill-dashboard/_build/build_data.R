@@ -15,10 +15,15 @@ suppressMessages({
 })
 
 # ---- config ------------------------------------------------------------------
-AS_OF <- as.Date("2026-12-05")
+AS_OF <- as.Date("2026-12-22")
 START_YEAR <- 2024
 N_MONTHS <- (year(AS_OF) - START_YEAR) * 12 + month(AS_OF) # 36
-TYPES <- c("Backyard House", "Duplex to Fourplex", "Fiveplex to Eightplex")
+TYPES <- c(
+  "Single detached",
+  "Backyard House",
+  "Duplex to Fourplex",
+  "Fiveplex to Eightplex"
+)
 DATA <- "../../../data"
 OUT <- ".."
 PROPERTY_CACHE <- Sys.getenv("EDMONTON_BP_CACHE_PATH")
@@ -32,8 +37,12 @@ norm_name <- function(x) str_squish(str_to_upper(x))
 pretty_name <- function(x) {
   x |>
     str_to_title() |>
-    str_replace_all("\\bMc[a-z]", \(m) paste0("Mc", str_to_upper(str_sub(m, -1)))) |>
-    str_replace_all("\\bO'([a-z])", \(m) paste0("O'", str_to_upper(str_sub(m, -1))))
+    str_replace_all("\\bMc[a-z]", \(m) {
+      paste0("Mc", str_to_upper(str_sub(m, -1)))
+    }) |>
+    str_replace_all("\\bO'([a-z])", \(m) {
+      paste0("O'", str_to_upper(str_sub(m, -1)))
+    })
 }
 pretty_address <- function(x) {
   x |>
@@ -63,7 +72,10 @@ is_rs <- function(zoning) {
 }
 
 permits <- bp_raw |>
-  filter(date_issued >= as.Date(paste0(START_YEAR, "-01-01")), date_issued <= AS_OF) |>
+  filter(
+    date_issued >= as.Date(paste0(START_YEAR, "-01-01")),
+    date_issued <= AS_OF
+  ) |>
   filter_edmonton_residential() |>
   filter(units_added >= 1, work_type != "(04) Excavation") |>
   add_edmonton_project_type() |>
@@ -76,10 +88,21 @@ permits <- bp_raw |>
     m = as.integer((year - START_YEAR) * 12 + month_number - 1),
     has_geom = !st_is_empty(geometry),
     # Occupancy granted = the building is complete. YYYYMM of the date, 0 if none recorded.
-    occ_ym = if_else(is.na(occupancy_granted_date), 0L, as.integer(year(occupancy_granted_date) * 100 + month(occupancy_granted_date))),
+    occ_ym = if_else(
+      is.na(occupancy_granted_date),
+      0L,
+      as.integer(
+        year(occupancy_granted_date) * 100 + month(occupancy_granted_date)
+      )
+    ),
     occ = occ_ym > 0L
   )
-message("permits in scope: ", nrow(permits), "; units: ", sum(permits$units_added))
+message(
+  "permits in scope: ",
+  nrow(permits),
+  "; units: ",
+  sum(permits$units_added)
+)
 stopifnot(!anyNA(permits$neighbourhood), all(permits$m %in% 0:(N_MONTHS - 1)))
 
 # ---- 2. property roll: RS lots, year built, and coordinates for pass B --------
@@ -87,14 +110,24 @@ stopifnot(!anyNA(permits$neighbourhood), all(permits$m %in% 0:(N_MONTHS - 1)))
 # dkk9-cj3x, fetched through the SODA3 API (same credentials as the permits) and
 # cached by fetch date next to the permit cache. The newest cached file is reused;
 # set PROPERTY_REFRESH=1 to fetch again.
-get_property_roll <- function(cache_dir, refresh = Sys.getenv("PROPERTY_REFRESH") == "1") {
-  cached <- sort(list.files(cache_dir, "^edmonton_property_information_rs_.*\\.rds$", full.names = TRUE))
+get_property_roll <- function(
+  cache_dir,
+  refresh = Sys.getenv("PROPERTY_REFRESH") == "1"
+) {
+  cached <- sort(list.files(
+    cache_dir,
+    "^edmonton_property_information_rs_.*\\.rds$",
+    full.names = TRUE
+  ))
   if (!refresh && length(cached) > 0) {
     return(list(roll = readRDS(tail(cached, 1)), snapshot = tail(cached, 1)))
   }
   key_id <- Sys.getenv("SOCRATA_KEY_ID")
   key_secret <- Sys.getenv("SOCRATA_KEY_SECRET")
-  stopifnot("Set SOCRATA_KEY_ID and SOCRATA_KEY_SECRET" = nzchar(key_id) && nzchar(key_secret))
+  stopifnot(
+    "Set SOCRATA_KEY_ID and SOCRATA_KEY_SECRET" = nzchar(key_id) &&
+      nzchar(key_secret)
+  )
 
   page_size <- 50000L
   offset <- 0L
@@ -102,9 +135,12 @@ get_property_roll <- function(cache_dir, refresh = Sys.getenv("PROPERTY_REFRESH"
   repeat {
     query <- sprintf(
       "SELECT house_number, street_name, zoning, neighbourhood, year_built, latitude, longitude WHERE zoning = 'RS' ORDER BY :id LIMIT %d OFFSET %d",
-      page_size, offset
+      page_size,
+      offset
     )
-    resp <- httr2::request("https://data.edmonton.ca/api/v3/views/dkk9-cj3x/query.json") |>
+    resp <- httr2::request(
+      "https://data.edmonton.ca/api/v3/views/dkk9-cj3x/query.json"
+    ) |>
       httr2::req_auth_basic(key_id, key_secret) |>
       httr2::req_url_query(query = query) |>
       httr2::req_timeout(120) |>
@@ -112,24 +148,55 @@ get_property_roll <- function(cache_dir, refresh = Sys.getenv("PROPERTY_REFRESH"
       httr2::req_perform()
     page <- jsonlite::fromJSON(httr2::resp_body_string(resp))
     pages <- c(pages, list(as_tibble(page)))
-    if (nrow(page) < page_size) break
+    if (nrow(page) < page_size) {
+      break
+    }
     offset <- offset + page_size
   }
   roll <- bind_rows(pages) |>
-    select(house_number, street_name, zoning, neighbourhood, year_built, latitude, longitude) |>
+    select(
+      house_number,
+      street_name,
+      zoning,
+      neighbourhood,
+      year_built,
+      latitude,
+      longitude
+    ) |>
     mutate(across(c(year_built, latitude, longitude), as.numeric))
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
-  file <- file.path(cache_dir, sprintf("edmonton_property_information_rs_%s.rds", Sys.Date()))
+  file <- file.path(
+    cache_dir,
+    sprintf("edmonton_property_information_rs_%s.rds", Sys.Date())
+  )
   saveRDS(roll, file)
   list(roll = roll, snapshot = file)
 }
 
 property <- get_property_roll(PROPERTY_CACHE)
-PROPERTY_SNAPSHOT <- str_extract(basename(property$snapshot), "[0-9]{4}-[0-9]{2}-[0-9]{2}")
-message("property roll: ", nrow(property$roll), " RS rows, snapshot ", PROPERTY_SNAPSHOT)
+PROPERTY_SNAPSHOT <- str_extract(
+  basename(property$snapshot),
+  "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+)
+message(
+  "property roll: ",
+  nrow(property$roll),
+  " RS rows, snapshot ",
+  PROPERTY_SNAPSHOT
+)
 stopifnot(
   "property roll looks too small" = nrow(property$roll) > 100000,
-  all(c("house_number", "street_name", "neighbourhood", "year_built", "latitude", "longitude") %in% names(property$roll))
+  all(
+    c(
+      "house_number",
+      "street_name",
+      "neighbourhood",
+      "year_built",
+      "latitude",
+      "longitude"
+    ) %in%
+      names(property$roll)
+  )
 )
 roll <- property$roll |>
   filter(!is.na(house_number)) |>
@@ -169,18 +236,28 @@ pts <- permits |>
   left_join(permit_xy, by = "row") |>
   left_join(roll_xy, by = c("house", "street")) |>
   mutate(
-    q = case_when(!is.na(lon_a) ~ 0L, !is.na(lon_b) ~ 1L, .default = NA_integer_),
+    q = case_when(
+      !is.na(lon_a) ~ 0L,
+      !is.na(lon_b) ~ 1L,
+      .default = NA_integer_
+    ),
     lon = coalesce(lon_a, lon_b),
     lat = coalesce(lat_a, lat_b)
   )
 message(
-  "geocoded: permit geometry ", sum(pts$q == 0, na.rm = TRUE),
-  ", address match ", sum(pts$q == 1, na.rm = TRUE),
-  ", unmapped ", sum(is.na(pts$q))
+  "geocoded: permit geometry ",
+  sum(pts$q == 0, na.rm = TRUE),
+  ", address match ",
+  sum(pts$q == 1, na.rm = TRUE),
+  ", unmapped ",
+  sum(is.na(pts$q))
 )
 
 # ---- 3. neighbourhoods -------------------------------------------------------
-nb <- read_sf(file.path(DATA, "City_of_Edmonton_-_Neighbourhoods_20260417.geojson")) |>
+nb <- read_sf(file.path(
+  DATA,
+  "City_of_Edmonton_-_Neighbourhoods_20260417.geojson"
+)) |>
   st_transform(4326) |>
   transmute(
     id = as.integer(neighbourhood_number),
@@ -192,8 +269,14 @@ nb <- read_sf(file.path(DATA, "City_of_Edmonton_-_Neighbourhoods_20260417.geojso
 stopifnot(!anyDuplicated(nb$key))
 
 unmatched <- setdiff(unique(pts$neighbourhood), nb$key)
-stopifnot("permit neighbourhoods missing from polygons" = length(unmatched) == 0)
-pts <- left_join(pts, st_drop_geometry(nb) |> select(key, id), by = c("neighbourhood" = "key"))
+stopifnot(
+  "permit neighbourhoods missing from polygons" = length(unmatched) == 0
+)
+pts <- left_join(
+  pts,
+  st_drop_geometry(nb) |> select(key, id),
+  by = c("neighbourhood" = "key")
+)
 
 # Population. 2021 file is three stacked copies of one table (header repeated).
 read_pop <- function(path, name_col, value_col) {
@@ -203,11 +286,26 @@ read_pop <- function(path, name_col, value_col) {
     mutate(name = fix_name(name), n = parse_number(as.character(n))) |>
     distinct(name, .keep_all = TRUE)
 }
-pop21 <- read_pop(file.path(DATA, "population_2021.csv"), "NEIGHBOURHOOD", "2021") |> rename(p21 = n)
-pop71 <- read_pop(file.path(DATA, "population_1971.csv"), "Neighbourhood", "Total - Age") |> rename(p71 = n)
+pop21 <- read_pop(
+  file.path(DATA, "population_2021.csv"),
+  "NEIGHBOURHOOD",
+  "2021"
+) |>
+  rename(p21 = n)
+pop71 <- read_pop(
+  file.path(DATA, "population_1971.csv"),
+  "Neighbourhood",
+  "Total - Age"
+) |>
+  rename(p71 = n)
 for (p in list(pop21, pop71)) {
   miss <- setdiff(p$name, nb$key)
-  if (length(miss)) message("population names with no polygon (ignored): ", paste(miss, collapse = ", "))
+  if (length(miss)) {
+    message(
+      "population names with no polygon (ignored): ",
+      paste(miss, collapse = ", ")
+    )
+  }
 }
 
 # Neighbourhood type: from permits where known, else from the centroid.
@@ -229,7 +327,11 @@ neighbourhoods <- nb |>
     pt = replace_na(pt, 0L),
     ut = replace_na(ut, 0),
     pc = round(pt / rs, 5),
-    pg = if_else(!is.na(p71) & p71 > 0 & !is.na(p21) & p21 > 0, round(p21 / p71 - 1, 4), NA_real_),
+    pg = if_else(
+      !is.na(p71) & p71 > 0 & !is.na(p21) & p21 > 0,
+      round(p21 / p71 - 1, 4),
+      NA_real_
+    ),
     ty = as.character(neighbourhood_type),
     yb = as.integer(yb)
   ) |>
@@ -240,7 +342,11 @@ stopifnot(all(unique(pts$id) %in% neighbourhoods$id))
 untyped <- is.na(neighbourhoods$ty)
 if (any(untyped)) {
   cen <- st_centroid(st_geometry(neighbourhoods[untyped, ]))
-  in_mature <- lengths(st_intersects(cen, st_transform(mature_neighbourhood, 4326))) > 0
+  in_mature <- lengths(st_intersects(
+    cen,
+    st_transform(mature_neighbourhood, 4326)
+  )) >
+    0
   in_henday <- lengths(st_intersects(cen, st_transform(henday, 4326))) > 0
   neighbourhoods$ty[untyped] <- case_when(
     in_mature ~ "Mature",
@@ -251,9 +357,18 @@ if (any(untyped)) {
 
 # Simplify with shared-topology preservation; keep only what the map needs.
 neighbourhoods <- tryCatch(
-  rmapshaper::ms_simplify(neighbourhoods, keep = 0.12, keep_shapes = TRUE, snap = TRUE),
+  rmapshaper::ms_simplify(
+    neighbourhoods,
+    keep = 0.12,
+    keep_shapes = TRUE,
+    snap = TRUE
+  ),
   error = function(e) {
-    message("rmapshaper failed (", conditionMessage(e), "); falling back to st_simplify")
+    message(
+      "rmapshaper failed (",
+      conditionMessage(e),
+      "); falling back to st_simplify"
+    )
     neighbourhoods |>
       st_transform(3776) |>
       st_simplify(preserveTopology = TRUE, dTolerance = 10) |>
@@ -263,9 +378,20 @@ neighbourhoods <- tryCatch(
 
 # ---- 4. LRT stops ------------------------------------------------------------
 future_stops <- read_sf(file.path(DATA, "future_lrt_stops.geojson")) |>
-  filter(!(stop_name %in% c("Castle Downs Station", "145 Ave Station", "137 Ave Station", "132 Ave Station")))
+  filter(
+    !(stop_name %in%
+      c(
+        "Castle Downs Station",
+        "145 Ave Station",
+        "137 Ave Station",
+        "132 Ave Station"
+      ))
+  )
 lrt <- load_edmonton_transit_stops(
-  gtfs_path = file.path(DATA, "ca-alberta-edmonton-transit-system-gtfs-714.zip"),
+  gtfs_path = file.path(
+    DATA,
+    "ca-alberta-edmonton-transit-system-gtfs-714.zip"
+  ),
   service_date = as.Date("2023-11-09"),
   future_stops = future_stops,
   crs = 4326
@@ -285,12 +411,15 @@ shape_routes <- gtfs$trips |>
 shapes_m <- tidytransit::shapes_as_sf(gtfs$shapes) |>
   inner_join(shape_routes, by = "shape_id") |>
   st_transform(METRIC)
-route_line <- function(id) shapes_m |> filter(route_id == id) |> st_union() |> st_line_merge()
+route_line <- function(id) {
+  shapes_m |> filter(route_id == id) |> st_union() |> st_line_merge()
+}
 capital <- route_line(lrt_route_ids[["Capital"]])
 valley <- route_line(lrt_route_ids[["Valley"]])
 # Metro shares about 5 km of track with Capital as near-coincident shapes that
 # would draw as doubled lines, so keep only the part Capital doesn't cover.
-metro <- route_line(lrt_route_ids[["Metro"]]) |> st_difference(st_buffer(capital, 20))
+metro <- route_line(lrt_route_ids[["Metro"]]) |>
+  st_difference(st_buffer(capital, 20))
 existing_lines <- st_sf(
   kind = "existing",
   line = c("Capital", "Valley", "Metro"),
@@ -313,19 +442,28 @@ fetch_osm <- function() {
       error = \(e) ""
     )
     # Overpass reports "server too busy" as a 200 with a non-JSON body.
-    if (nzchar(txt) && jsonlite::validate(txt)) return(txt)
+    if (nzchar(txt) && jsonlite::validate(txt)) {
+      return(txt)
+    }
     message("Overpass attempt ", attempt, " failed; retrying")
     Sys.sleep(20 * attempt)
   }
-  stop("Overpass never returned valid JSON. Try again later, or place a saved response at ", osm_cache)
+  stop(
+    "Overpass never returned valid JSON. Try again later, or place a saved response at ",
+    osm_cache
+  )
 }
-if (!file.exists(osm_cache) || Sys.getenv("REFRESH_OSM") == "1") writeLines(fetch_osm(), osm_cache)
+if (!file.exists(osm_cache) || Sys.getenv("REFRESH_OSM") == "1") {
+  writeLines(fetch_osm(), osm_cache)
+}
 osm_ways <- fromJSON(osm_cache, simplifyVector = FALSE)$elements
 stopifnot("no OSM ways in cache" = length(osm_ways) > 0)
 osm_m <- st_sf(
   osm_name = map_chr(osm_ways, \(w) w$tags$name %||% NA_character_),
   geometry = st_sfc(
-    map(osm_ways, \(w) st_linestring(do.call(rbind, map(w$geometry, \(p) c(p$lon, p$lat))))),
+    map(osm_ways, \(w) {
+      st_linestring(do.call(rbind, map(w$geometry, \(p) c(p$lon, p$lat))))
+    }),
     crs = 4326
   )
 ) |>
@@ -342,15 +480,24 @@ osm_m$line <- case_when(
 )
 named <- !is.na(osm_m$line)
 stopifnot("no OSM ways could be assigned to a line by name" = any(named))
-osm_m$line[!named] <- osm_m$line[named][st_nearest_feature(osm_m[!named, ], osm_m[named, ])]
+osm_m$line[!named] <- osm_m$line[named][st_nearest_feature(
+  osm_m[!named, ],
+  osm_m[named, ]
+)]
 print(osm_m |> st_drop_geometry() |> count(line, osm_name))
 
 # Official colours: the GTFS route_color, as in the blog posts. Existing and
 # under-construction segments of a line share a colour.
 line_colours <- gtfs$routes |>
   filter(route_id %in% lrt_route_ids) |>
-  transmute(line = names(lrt_route_ids)[match(route_id, lrt_route_ids)], colour = paste0("#", str_remove(route_color, "^#")))
-stopifnot("expected a colour for each of the three lines" = nrow(line_colours) == 3, !anyNA(line_colours$colour))
+  transmute(
+    line = names(lrt_route_ids)[match(route_id, lrt_route_ids)],
+    colour = paste0("#", str_remove(route_color, "^#"))
+  )
+stopifnot(
+  "expected a colour for each of the three lines" = nrow(line_colours) == 3,
+  !anyNA(line_colours$colour)
+)
 
 construction_lines <- osm_m |>
   group_by(line) |>
@@ -363,14 +510,21 @@ construction <- st_union(construction_lines)
 # Every future stop should sit on a mapped alignment. Print the evidence, then
 # fail loudly if the three line ends are not covered.
 future_m <- filter(lrt_m, status == "future")
-future_gap <- tibble(stop = future_m$name, metres_to_line = round(as.numeric(st_distance(future_m, construction)[, 1])))
+future_gap <- tibble(
+  stop = future_m$name,
+  metres_to_line = round(as.numeric(st_distance(future_m, construction)[, 1]))
+)
 print(future_gap, n = Inf)
 line_ends <- c("Lewis Farms", "Heritage Valley North", "Blatchford Gate")
 stopifnot(
-  "line end not covered by an OSM alignment (see table above)" =
-    all(future_gap$metres_to_line[future_gap$stop %in% line_ends] <= 200),
-  "Valley West alignment does not reach the existing 102 Street stop" =
-    as.numeric(st_distance(filter(lrt_m, name == "102 Street"), construction)) <= 500
+  "line end not covered by an OSM alignment (see table above)" = all(
+    future_gap$metres_to_line[future_gap$stop %in% line_ends] <= 200
+  ),
+  "Valley West alignment does not reach the existing 102 Street stop" = as.numeric(st_distance(
+    filter(lrt_m, name == "102 Street"),
+    construction
+  )) <=
+    500
 )
 
 lrt_lines <- bind_rows(existing_lines, construction_lines) |>
@@ -389,8 +543,12 @@ lrt_buffers <- st_sf(
   st_simplify(dTolerance = 3) |>
   st_transform(4326)
 stopifnot(
-  "invalid LRT geometry" = all(st_is_valid(lrt_lines)) && all(st_is_valid(lrt_buffers)),
-  "expected 3 existing + 3 under-construction line features" = nrow(lrt_lines) == 6,
+  "invalid LRT geometry" = all(st_is_valid(lrt_lines)) &&
+    all(st_is_valid(lrt_buffers)),
+  "expected 3 existing + 3 under-construction line features" = nrow(
+    lrt_lines
+  ) ==
+    6,
   "every line feature needs a colour" = !anyNA(lrt_lines$colour)
 )
 
@@ -398,7 +556,10 @@ stopifnot(
 # Same stops as the Q3 building permits post: routes 1-9 with scheduled 15-minute
 # headways, 6 am to 9 pm, on the 2023-11-09 service day.
 fbus <- get_edmonton_frequent_bus_stops(
-  gtfs_path = file.path(DATA, "ca-alberta-edmonton-transit-system-gtfs-714.zip"),
+  gtfs_path = file.path(
+    DATA,
+    "ca-alberta-edmonton-transit-system-gtfs-714.zip"
+  ),
   service_date = as.Date("2023-11-09"),
   crs = METRIC
 )
@@ -406,7 +567,10 @@ fbus_route_ids <- gtfs$routes |>
   filter(route_short_name %in% sprintf("%03d", 1:9)) |>
   pull(route_id)
 fbus_shapes <- tidytransit::shapes_as_sf(gtfs$shapes) |>
-  inner_join(distinct(filter(gtfs$trips, route_id %in% fbus_route_ids), shape_id), by = "shape_id") |>
+  inner_join(
+    distinct(filter(gtfs$trips, route_id %in% fbus_route_ids), shape_id),
+    by = "shape_id"
+  ) |>
   st_transform(METRIC)
 # Route 1 branches (1A/1B) run every ~30 minutes and have no frequent stops of their
 # own, so keep only the part of each route within 250 m of a frequent stop.
@@ -423,11 +587,15 @@ fbus_buffer <- st_sf(r = 400L, geometry = st_union(st_buffer(fbus, 400))) |>
 fbus_pts <- fbus |> transmute(name = stop_name) |> st_transform(4326)
 stopifnot(
   "unexpected frequent stop count" = between(nrow(fbus), 100, 2000),
-  "invalid frequent bus geometry" = all(st_is_valid(fbus_line)) && all(st_is_valid(fbus_buffer)),
+  "invalid frequent bus geometry" = all(st_is_valid(fbus_line)) &&
+    all(st_is_valid(fbus_buffer)),
   "empty frequent bus line" = !st_is_empty(fbus_line)[1],
-  "frequent stops far from the mapped line" =
-    all(as.numeric(st_distance(fbus, st_transform(fbus_line, METRIC))[, 1]) <= 250),
-  "buffer misses a stop" = all(lengths(st_intersects(fbus_pts, fbus_buffer)) > 0)
+  "frequent stops far from the mapped line" = all(
+    as.numeric(st_distance(fbus, st_transform(fbus_line, METRIC))[, 1]) <= 250
+  ),
+  "buffer misses a stop" = all(
+    lengths(st_intersects(fbus_pts, fbus_buffer)) > 0
+  )
 )
 message("frequent bus stops: ", nrow(fbus))
 
@@ -448,13 +616,27 @@ permits_json <- list(
     n_mapped = nrow(mapped),
     units_total = sum(pts$units_added),
     n_occ = sum(pts$occ),
-    occ_median_lag_days = as.integer(median(as.numeric(pts$occupancy_granted_date - pts$date_issued)[pts$occ])),
-    occ_before_issue = sum(pts$occupancy_granted_date < pts$date_issued, na.rm = TRUE),
-    geo_src_counts = list(permit = sum(mapped$q == 0), address = sum(mapped$q == 1))
+    occ_median_lag_days = as.integer(median(as.numeric(
+      pts$occupancy_granted_date - pts$date_issued
+    )[pts$occ])),
+    occ_before_issue = sum(
+      pts$occupancy_granted_date < pts$date_issued,
+      na.rm = TRUE
+    ),
+    geo_src_counts = list(
+      permit = sum(mapped$q == 0),
+      address = sum(mapped$q == 1)
+    )
   ),
-  x0 = x0, y0 = y0, s = S,
-  t = mapped$t, m = mapped$m, u = as.integer(mapped$units_added), o = mapped$occ_ym,
-  i = mapped$id, q = mapped$q,
+  x0 = x0,
+  y0 = y0,
+  s = S,
+  t = mapped$t,
+  m = mapped$m,
+  u = as.integer(mapped$units_added),
+  o = mapped$occ_ym,
+  i = mapped$id,
+  q = mapped$q,
   x = as.integer(round((mapped$lon - x0) * S)),
   y = as.integer(round((mapped$lat - y0) * S)),
   a = pretty_address(mapped$address)
@@ -463,9 +645,13 @@ permits_json <- list(
 facts <- pts |>
   group_by(id, t, m) |>
   summarize(
-    p = n(), u = as.integer(sum(units_added)), pm = sum(!is.na(q)),
+    p = n(),
+    u = as.integer(sum(units_added)),
+    pm = sum(!is.na(q)),
     # the same three counts restricted to permits with occupancy granted
-    po = sum(occ), uo = as.integer(sum(units_added[occ])), pmo = sum(occ & !is.na(q)),
+    po = sum(occ),
+    uo = as.integer(sum(units_added[occ])),
+    pmo = sum(occ & !is.na(q)),
     .groups = "drop"
   ) |>
   arrange(id, t, m)
@@ -476,22 +662,51 @@ stopifnot(
   "facts permits != permits" = sum(facts$p) == nrow(pts),
   "facts units != units" = sum(facts$u) == sum(pts$units_added),
   "facts mapped != mapped" = sum(facts$pm) == nrow(mapped),
-  "facts occupancy != occupancy" = sum(facts$po) == sum(pts$occ) && sum(facts$uo) == sum(pts$units_added[pts$occ]) && sum(facts$pmo) == sum(mapped$occ),
+  "facts occupancy != occupancy" = sum(facts$po) == sum(pts$occ) &&
+    sum(facts$uo) == sum(pts$units_added[pts$occ]) &&
+    sum(facts$pmo) == sum(mapped$occ),
   "coords outside Edmonton" = all(
     between(mapped$lon, EDMONTON_BBOX[["xmin"]], EDMONTON_BBOX[["xmax"]]),
     between(mapped$lat, EDMONTON_BBOX[["ymin"]], EDMONTON_BBOX[["ymax"]])
   ),
-  "arrays not aligned" = length(unique(lengths(permits_json[c("t", "m", "u", "o", "i", "q", "x", "y", "a")]))) == 1,
+  "arrays not aligned" = length(unique(lengths(permits_json[c(
+    "t",
+    "m",
+    "u",
+    "o",
+    "i",
+    "q",
+    "x",
+    "y",
+    "a"
+  )]))) ==
+    1,
   "ids not integer" = is.integer(neighbourhoods$id)
 )
 
 # ---- 7. write ----------------------------------------------------------------
-write_json(permits_json, file.path(OUT, "permits.json"), auto_unbox = TRUE, digits = NA)
-write_json(facts_json, file.path(OUT, "neighbourhood-facts.json"), auto_unbox = TRUE)
+write_json(
+  permits_json,
+  file.path(OUT, "permits.json"),
+  auto_unbox = TRUE,
+  digits = NA
+)
+write_json(
+  facts_json,
+  file.path(OUT, "neighbourhood-facts.json"),
+  auto_unbox = TRUE
+)
 
 write_geo <- function(x, path, ...) {
   unlink(path)
-  st_write(x, path, driver = "GeoJSON", quiet = TRUE, layer_options = c("COORDINATE_PRECISION=5", "RFC7946=YES"), ...)
+  st_write(
+    x,
+    path,
+    driver = "GeoJSON",
+    quiet = TRUE,
+    layer_options = c("COORDINATE_PRECISION=5", "RFC7946=YES"),
+    ...
+  )
 }
 write_geo(neighbourhoods, file.path(OUT, "neighbourhoods.geojson"))
 write_geo(lrt, file.path(OUT, "lrt.geojson"))
@@ -502,11 +717,36 @@ write_geo(fbus_line, file.path(OUT, "fbus-lines.geojson"))
 write_geo(fbus_buffer, file.path(OUT, "fbus-buffers.geojson"))
 
 sizes <- map_dfr(
-  c("permits.json", "neighbourhood-facts.json", "neighbourhoods.geojson", "lrt.geojson", "lrt-lines.geojson", "lrt-buffers.geojson", "fbus-stops.geojson", "fbus-lines.geojson", "fbus-buffers.geojson"),
+  c(
+    "permits.json",
+    "neighbourhood-facts.json",
+    "neighbourhoods.geojson",
+    "lrt.geojson",
+    "lrt-lines.geojson",
+    "lrt-buffers.geojson",
+    "fbus-stops.geojson",
+    "fbus-lines.geojson",
+    "fbus-buffers.geojson"
+  ),
   \(f) {
     p <- file.path(OUT, f)
-    tibble(file = f, kb = round(file.size(p) / 1024, 1), gz_kb = round(length(memCompress(readBin(p, "raw", file.size(p)), "gzip")) / 1024, 1))
+    tibble(
+      file = f,
+      kb = round(file.size(p) / 1024, 1),
+      gz_kb = round(
+        length(memCompress(readBin(p, "raw", file.size(p)), "gzip")) / 1024,
+        1
+      )
+    )
   }
 )
 print(sizes)
-message("OK: ", nrow(pts), " permits (", nrow(mapped), " mapped), ", nrow(neighbourhoods), " neighbourhoods")
+message(
+  "OK: ",
+  nrow(pts),
+  " permits (",
+  nrow(mapped),
+  " mapped), ",
+  nrow(neighbourhoods),
+  " neighbourhoods"
+)
