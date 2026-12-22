@@ -8,7 +8,7 @@
   // ---- palette (validated all-pairs for CVD and normal vision, see plan) -------
   const PALETTE = {
     light: {
-      types: ['#2a78d6', '#eb6834', '#1baf7a'],
+      types: ['#d6409f', '#2a78d6', '#eb6834', '#1baf7a'],
       ring: '#ffffff',
       // Diverging, gold (decline) to purple (growth) with a white midpoint. Not green, which
       // would collide with the aqua Fiveplex dots. Ordered by increasing population change.
@@ -22,7 +22,7 @@
       halo: '#ffffff',
     },
     dark: {
-      types: ['#3987e5', '#d95926', '#199e70'],
+      types: ['#e04aa8', '#3987e5', '#d95926', '#199e70'],
       ring: '#1b1b1b',
       div: ['#c4ad1f', '#e6cf5a', '#f3e3a0', '#ffffff', '#cfa8de', '#a86bc4', '#8a3fa8'],
       nodata: '#555555',
@@ -94,7 +94,7 @@
 
   // ---- state -------------------------------------------------------------------
   const DEFAULT_RADII = [800];
-  const DEFAULT_TYPES = [2]; // Fiveplex to Eightplex only, until the user ticks more
+  const DEFAULT_TYPES = [3]; // Fiveplex to Eightplex only, until the user ticks more
   const state = {
     month: 0, // last month shown; set to the final month after load
     step: 'month', // slider granularity: 'month' | 'year'
@@ -367,7 +367,7 @@
       id: 'jd-permits', type: 'circle', source: 'jd-permits',
       filter: permitFilter(),
       paint: {
-        'circle-color': ['match', ['get', 't'], 0, p.types[0], 1, p.types[1], 2, p.types[2], '#888888'],
+        'circle-color': ['match', ['get', 't'], 0, p.types[0], 1, p.types[1], 2, p.types[2], 3, p.types[3], '#888888'],
         // One size for every permit; dot size does not encode homes added.
         'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2.25, 15, 4],
         'circle-opacity': 0.9,
@@ -922,7 +922,7 @@
     const m = D.meta;
     const g = m.geo_src_counts;
     const items = [
-      `Scope: ${fmtInt(m.n_total)} residential permits issued from January 2024 to ${m.as_of}, in RS-zoned lots, adding a backyard house, or two to eight homes. Excavation permits are excluded.`,
+      `Scope: ${fmtInt(m.n_total)} residential permits issued from January 2024 to ${m.as_of}, in RS-zoned lots, adding a single detached house, a backyard house, or two to eight homes. Excavation permits are excluded.`,
       `Location: ${fmtInt(g.permit)} permits are plotted at their own coordinates and ${fmtInt(g.address)} are matched by address to the City's property roll (${m.property_snapshot} snapshot). Those sit at the centre of the parcel, so they can be tens of metres off. ${fmtInt(m.n_total - m.n_mapped)} could not be located.`,
       'Neighbourhood totals and every number in the stat strip use all permits, including the ones with no location.',
       'Frequent bus: ETS Frequent Network routes 1 to 9, at stops with scheduled service every 15 minutes or better between 6 am and 9 pm (City of Edmonton transit feed, 2023-11-09 service day). The line is drawn only where it serves those stops, and the 400 m distance is straight-line from each stop.',
