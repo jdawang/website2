@@ -191,7 +191,7 @@ Interactive companion to `blog/2026/rs-zone-amendments`: readers change the tran
 - `rs-map.js` copies the basemap plumbing from the infill dashboard rather than sharing it. In `index.qmd` the cells that build the maps must reference no inputs (each is built once; separate cells update them), or the maps are rebuilt on every click. A map in a hidden tab has no size, so the `tabSync` cell resizes a map and copies the other map's camera when its tab is shown.
 - GeoJSON written by GDAL can contain geometry collections with line fragments, which MapLibre won't draw as fills: `write_polygons()` in `build_data.R` rewrites every polygon file as plain MultiPolygons. Layer filters must be real expressions (`['==', ['get', 'x'], 1]`); `['==', 1, 0]` reads as an invalid legacy filter and the layer silently never gets added.
 - Outcome colours reuse the infill dashboard's validated CVD-safe map hues (blue allowed, green saved, orange lost).
-- `export-card.js` draws the Export image / Share card (1200x630 PNG at 2x) on a canvas. `describeChanges()` there must gain a line whenever a new option is added to `PROPOSED` in `rules.js`.
+- `export-card.js` draws the Export image / Share card (1200x630 PNG at 2x) on a canvas. `describeChanges()` (what differs, as proposal → scenario) and `describeRemaining()` (the proposal's restrictions still applied) there must be updated whenever a new option is added to `PROPOSED` in `rules.js`.
 - Never name an output directory `data` (see the infill dashboard note).
 
 ## standard.site publishing (AT Protocol)

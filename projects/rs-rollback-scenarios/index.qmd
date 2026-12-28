@@ -2,7 +2,7 @@
 title: "Zoning rollback scenario explorer"
 description: "Edmonton's proposed RS amendments would have blocked 57.5% of the homes in backyard house and plex permits on RS land since July 2020. Change the transit areas, rowhouse ban, unit cap, site area or parking rules and see how many homes your version saves."
 date: "2026-12-20"
-date-modified: "2026-12-20"
+date-modified: "2026-12-28"
 categories: [housing, edmonton, zoning, map, dashboard]
 page-layout: full
 body-classes: rs-scenarios-page
@@ -70,6 +70,7 @@ theme = Generators.observe((notify) => {
 viewof scenario = {
   const state = { ...PROPOSED, ...decodeScenario(location.hash) };
   const opts = (values, labels) => values.map((v, i) => `<option value="${v}">${labels[i]}</option>`).join("");
+  const capLabels = ["6 homes", "8 homes", "none"];
   const radii = opts(OPTIONS.lrtR, ["400 m", "600 m", "800 m"]);
   const form = document.createElement("form");
   form.className = "rs-form";
@@ -100,12 +101,16 @@ viewof scenario = {
     <fieldset>
       <legend>Rules</legend>
       <label><input type="checkbox" data-k="ban"> Rowhouse and apartment ban (outside the former RF3 areas)</label>
-      <label class="rs-sub"><input type="checkbox" data-k="rowTransit"> Allow rowhouses and apartments in transit areas (no unit cap)</label>
+      <label class="rs-sub"><input type="checkbox" data-k="rowTransit"> Allow rowhouses and apartments in transit areas</label>
+      <div class="rs-row rs-sub"><span>Unit cap on those</span>
+        <select data-k="rowCap" aria-label="Unit cap on rowhouses and apartments in transit areas">${opts(OPTIONS.rowCap, capLabels)}</select></div>
       <div class="rs-row"><span>Unit cap</span>
-        <select data-k="cap" aria-label="Unit cap">${opts(OPTIONS.cap, ["6 homes", "none"])}</select></div>
-      <div class="rs-row"><span>Lot area per principal dwelling</span>
-        <select data-k="site" aria-label="Lot area per principal dwelling">${opts(OPTIONS.site, ["150 m²", "100 m²", "no minimum"])}</select></div>
-      <p class="rs-hint">Suites and backyard houses are not counted.</p>
+        <select data-k="cap" aria-label="Unit cap">${opts(OPTIONS.cap, capLabels)}</select></div>
+      <div class="rs-row"><span>Minimum lot area</span>
+        <select data-k="site" aria-label="Minimum lot area">${opts(OPTIONS.site, ["150 m²", "100 m²", "75 m²", "50 m²", "no minimum"])}</select></div>
+      <div class="rs-row"><span>Lot area counted per</span>
+        <select data-k="sitePer" aria-label="Lot area counted per">${opts(OPTIONS.sitePer, ["principal dwelling", "dwelling"])}</select></div>
+      <p class="rs-hint">"Dwelling" includes suites and backyard houses, as in the RS zone (75 m²). The proposed amendments count principal dwellings only.</p>
       <label><input type="checkbox" data-k="parking"> Parking minimums</label>
     </fieldset>
 
@@ -126,7 +131,7 @@ viewof scenario = {
       state[k] = el.type === "checkbox" ? el.checked : Number(el.value);
     }
     // Sub-options only matter when their parent is on
-    const off = { lrtR: !state.lrt, future: !state.lrt, fR: !state.fstops, ncMin: !state.nc, rowTransit: !state.ban };
+    const off = { lrtR: !state.lrt, future: !state.lrt, fR: !state.fstops, ncMin: !state.nc, sitePer: !state.site, rowTransit: !state.ban, rowCap: !state.ban || !state.rowTransit };
     for (const el of controls) if (el.dataset.k in off) el.disabled = off[el.dataset.k];
     form.value = { ...state };
     const h = encodeScenario(state);
@@ -482,9 +487,10 @@ html`<div class="rs-bridge">${bridgeChart}</div><div class="rs-charts">${typeCha
 
 -   **Same test as the post.** Each permit is tested against four proposed rules: the rowhouse ban, the unit cap, minimum site area (permits from 2024 on only, because the site-area rule started with the RS zone; lot sizes come from the City's assessment roll) and parking. The parking test assumes each site provides at least 4 spaces, or 0.48 per home if that is more. The [post](../../blog/2026/rs-zone-amendments/index.qmd) explains and backtests that assumption.
 -   **Transit areas** are measured from each permit's location: LRT stations (including those under construction), the former transit avenues and Main Streets area, the frequent bus network (routes 1 to 9, buses every 15 minutes or better, from the November 9, 2023 schedule), and the City Plan's nodes and corridors.
--   **Allow rowhouses and apartments in transit areas** treats them like those in the former RF3 areas: allowed, uncapped, but still needing the minimum lot area per principal dwelling. Parking rates do not change. The former RMH areas (Lee Ridge and Dunluce) stay single detached only unless both the rowhouse ban and the unit cap are off. The option only applies while the ban is on.
--   **Redesign** keeps a blocked project at the most homes (duplex, suites and backyard houses) that the cap and parking allow, as in the post's redesign section. Most of these projects would probably not be viable at that size, so treat it as a best case.
--   **Bridge groups:** "Larger transit area (less parking)" means the permit now sits in a transit area, where the parking minimums are lower or zero. "Smaller transit area (more parking)" is the reverse: the permit has dropped out of a transit area and now fails the higher parking minimum. "Rowhouses in transit areas" also covers unit cap relief for rowhouses there. Redesigned homes are grouped as "Redesigned" whichever rule changes helped.
+-   **Allow rowhouses and apartments in transit areas** treats them like those in the former RF3 areas: allowed and still needing the minimum lot area. They are uncapped like the former RF3 areas, unless you pick a **Unit cap on those**. That cap applies only to the added rowhouses and apartments (mostly former RF1), and is set separately from the main **Unit cap**. The former RF3 areas stay uncapped either way. Parking rates do not change. The former RMH areas (Lee Ridge and Dunluce) stay single detached only unless both the rowhouse ban and the unit cap are off. The option only applies while the ban is on.
+-   **Minimum lot area** applies to duplexes, rowhouses and apartments permitted from 2024 on. The proposed amendments count principal dwellings only. Counting per dwelling also includes suites and backyard houses, as the RS zone does: at its 75 m², an eight-home rowhouse needs 600 m².
+-   **Redesign** keeps a blocked project at the most homes (duplex, suites and backyard houses) that the cap and parking allow, as in the post's redesign section. When lot area is counted per dwelling, it also drops homes until the lot is big enough. Most of these projects would probably not be viable at that size, so treat it as a best case.
+-   **Bridge groups:** "Larger transit area (less parking)" means the permit now sits in a transit area, where the parking minimums are lower or zero. "Smaller transit area (more parking)" is the reverse: the permit has dropped out of a transit area and now fails the higher parking minimum. "Site area per dwelling" covers permits that pass, or newly fail, because suites and backyard houses now count. "Rowhouses in transit areas" also covers unit cap relief for rowhouses there. Redesigned homes are grouped as "Redesigned" whichever rule changes helped.
 -   **Not tested:** height rules. **Left out:** <span id="rs-left-out">40</span> permits that could not be matched to RS land.
 -   Includes permits issued through <span id="rs-as-of">December 5, 2026</span>. Data: [City of Edmonton Open Data](https://data.edmonton.ca/). Basemap: [OpenFreeMap](https://openfreemap.org/) © OpenMapTiles © OpenStreetMap contributors.
 :::

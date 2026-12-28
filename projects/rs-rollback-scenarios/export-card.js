@@ -1,5 +1,6 @@
 // Export a scenario as a 1200x630 PNG card (drawn at 2x on a canvas, no dependencies).
-// describeChanges() must gain a line whenever a new option is added to PROPOSED in rules.js.
+// describeChanges() and describeRemaining() must be updated whenever an option is added to
+// PROPOSED in rules.js.
 import { PROPOSED, OOP_START, encodeScenario } from './rules.js';
 import { COLOURS, fmt } from './rs-map.js';
 
@@ -7,27 +8,43 @@ const W = 1200, H = 630, SCALE = 2;
 const GOOD = { light: '#1a8f63', dark: '#3dc08f' };
 const BAD = { light: '#c24a1c', dark: '#ee7a4b' };
 
-// Plain-language lines for every setting that differs from the proposed amendments.
+// Every setting that differs from the proposed amendments, as "what: proposal → scenario".
 // Sub-options are skipped while their parent is off, as in the form.
 export function describeChanges(s) {
   const P = PROPOSED;
   const out = [];
-  if (s.lrt !== P.lrt) out.push('LRT stations no longer count as transit areas');
+  const change = (what, from, to) => out.push(`${what}: ${from} → ${to}`);
+  const cap = (n) => (n ? `${n} homes` : 'none');
+  const lot = (x) => (x.site ? `${x.site} m² per ${x.sitePer ? 'dwelling' : 'principal dwelling'}` : 'none');
+  const nodes = s.ncMin === 2 ? 'primary corridors, major nodes, Centre City' : 'all';
+  if (s.lrt !== P.lrt) change('LRT transit areas', `within ${P.lrtR} m`, 'not counted');
   else if (s.lrt) {
-    if (s.lrtR !== P.lrtR) out.push(`LRT transit area: ${s.lrtR} m (proposal ${P.lrtR} m)`);
-    if (s.future !== P.future) out.push('Stations under construction left out of transit areas');
+    if (s.lrtR !== P.lrtR) change('LRT transit area', `${P.lrtR} m`, `${s.lrtR} m`);
+    if (s.future !== P.future) change('Stations under construction', 'counted', 'not counted');
   }
-  if (s.ta !== P.ta) out.push('Former transit avenues no longer count as transit areas');
-  if (s.ms !== P.ms) out.push('Former Main Streets overlay no longer counts as a transit area');
-  if (s.fstops !== P.fstops) out.push(`Frequent bus stops within ${s.fR} m count as transit areas`);
-  if (s.froutes !== P.froutes) out.push('Frequent bus routes (150 m) count as transit areas');
-  if (s.nc !== P.nc) out.push(s.ncMin === 2 ? 'Primary corridors, major nodes and Centre City count as transit areas' : 'City Plan nodes and corridors count as transit areas');
-  if (s.ban !== P.ban) out.push('No rowhouse and apartment ban');
-  else if (s.ban && s.rowTransit !== P.rowTransit) out.push('Rowhouses and apartments allowed in transit areas');
-  if (s.cap !== P.cap) out.push(s.cap === 0 ? 'No unit cap (proposal 6 homes)' : `Unit cap of ${s.cap} homes`);
-  if (s.site !== P.site) out.push(s.site === 0 ? 'No minimum lot area per dwelling' : `Lot area per dwelling: ${s.site} m² (proposal ${P.site} m²)`);
-  if (s.parking !== P.parking) out.push('No parking minimums');
-  if (s.redesign !== P.redesign) out.push('Blocked projects redesigned to the most homes the rules allow');
+  if (s.ta !== P.ta) change('Former transit avenues', 'transit area', 'not counted');
+  if (s.ms !== P.ms) change('Former Main Streets overlay', 'transit area', 'not counted');
+  if (s.fstops !== P.fstops) change('Frequent bus stops', 'not counted', `transit area within ${s.fR} m`);
+  if (s.froutes !== P.froutes) change('Frequent bus routes', 'not counted', 'transit area within 150 m');
+  if (s.nc !== P.nc) change('City Plan nodes and corridors', 'not counted', `transit area (${nodes})`);
+  if (s.ban !== P.ban) change('Rowhouse and apartment ban', 'on', 'off');
+  else if (s.ban && s.rowTransit !== P.rowTransit) change('Rowhouses in transit areas', 'banned outside former RF3', s.rowCap ? `up to ${s.rowCap} homes` : 'allowed, no cap');
+  if (s.cap !== P.cap) change('Unit cap', cap(P.cap), cap(s.cap));
+  if (s.site !== P.site || (s.site && s.sitePer !== P.sitePer)) change('Minimum lot area', lot(P), lot(s));
+  if (s.parking !== P.parking) change('Parking minimums', 'on', 'none');
+  if (s.redesign !== P.redesign) change('Blocked projects', 'dropped', 'redesigned to fit the rules');
+  return out;
+}
+
+// The proposal's new restrictions that the scenario still applies
+export function describeRemaining(s) {
+  const out = [];
+  if (s.ban) out.push(`No rowhouses or apartments outside former RF3${s.rowTransit ? ' and transit' : ''} areas`);
+  if (s.ban && s.rowTransit && s.rowCap) out.push(`Rowhouses in transit areas capped at ${s.rowCap} homes`);
+  if (s.cap) out.push(`Cap of ${s.cap} homes per lot (former RF3 rowhouses exempt)`);
+  if (s.site) out.push(`Lot area of at least ${s.site} m² per ${s.sitePer ? 'dwelling, suites included' : 'principal dwelling'}`);
+  if (s.parking) out.push('Parking minimums: 1 space per home, less in transit areas');
+  if (s.ban || s.cap) out.push('Single detached only in Lee Ridge and Dunluce');
   return out;
 }
 
@@ -74,7 +91,7 @@ export async function drawScenarioCard({ scenario, sum, baseSum, saved, cov, cov
   ctx.fillStyle = rule;
   ctx.fillRect(48, 126, W - 96, 1);
 
-  // Left: three stats
+  // Top: three stats
   const sign = saved > 0 ? '+' : saved < 0 ? '−' : '';
   const savedColour = saved > 0 ? GOOD[theme] : saved < 0 ? BAD[theme] : fg;
   const stats = [
@@ -85,46 +102,71 @@ export async function drawScenarioCard({ scenario, sum, baseSum, saved, cov, cov
     ['RS parcels in a transit area', pct(cov.transit / cov.total), fg, `${pct(covBase.transit / covBase.total)} under the proposal`],
   ];
   stats.forEach(([label, value, colour, sub], k) => {
-    const y = 160 + k * 135;
-    text(label, 48, y + 22, 19, { colour: muted });
-    text(value, 48, y + 76, 56, { weight: 700, colour });
-    text(sub, 48, y + 104, 19, { colour: muted });
+    const x = 48 + k * 384;
+    text(label, x, 154, 17, { colour: muted });
+    text(value, x, 202, 46, { weight: 700, colour });
+    text(sub, x, 228, 16, { colour: muted });
   });
+  ctx.fillStyle = rule;
+  ctx.fillRect(48, 246, W - 96, 1);
 
-  // Right: changes and a mini bridge
-  const rx = 560, rw = W - 48 - rx;
-  text('Changes from the proposed amendments', rx, 180, 22, { weight: 700 });
-  const changes = describeChanges(scenario);
-  ctx.font = `400 20px ${font}`;
-  let y = 214;
-  if (!changes.length) {
-    text('None: the City\u2019s proposed amendments', rx, y, 20, { colour: muted });
-    y += 28;
-  } else {
-    const MAX_LINES = 7;
-    let used = 0, shown = 0;
-    for (const item of changes) {
-      const lines = wrap(ctx, item, rw - 22);
-      if (used + lines.length > MAX_LINES) break;
-      text('•', rx, y, 20, { colour: muted });
-      for (const ln of lines) { text(ln, rx + 22, y, 20); y += 27; }
-      used += lines.length;
-      shown++;
+  // Bulleted list that steps the type size down until it fits
+  const bullets = (items, x, width, top, bottom) => {
+    let size, lines;
+    for (size of [17, 16, 15, 14, 13]) {
+      ctx.font = `400 ${size}px ${font}`;
+      lines = items.map((t) => wrap(ctx, t, width - 16));
+      const height = lines.reduce((h, l) => h + l.length * size * 1.25 + 5, 0);
+      if (height <= bottom - top) break;
     }
-    if (shown < changes.length) { text(`+ ${changes.length - shown} more changes`, rx + 22, y, 20, { colour: muted }); y += 27; }
-  }
+    let y = top + size;
+    for (const [k, item] of lines.entries()) {
+      // Keep a line free for the "more" note unless this is the last item
+      const room = k === lines.length - 1 ? 0 : size * 1.25;
+      if (y + (item.length - 1) * size * 1.25 + room > bottom) { text(`+ ${lines.length - k} more`, x + 16, y, size, { colour: muted }); return; }
+      text('•', x, y, size, { colour: muted });
+      for (const ln of item) { text(ln, x + 16, y, size); y += size * 1.25; }
+      y += 5;
+    }
+  };
+  const heading = (t, x) => text(t, x, 276, 19, { weight: 700 });
+  const changes = describeChanges(scenario);
+  heading('Changed (proposal → scenario)', 48);
+  if (changes.length) bullets(changes, 48, 390, 290, H - 70);
+  else text('Nothing: the City\u2019s proposed amendments', 48, 307, 17, { colour: muted });
+  const remaining = describeRemaining(scenario);
+  heading('New restrictions that remain', 470);
+  if (remaining.length) bullets(remaining, 470, 290, 290, H - 70);
+  else text('None', 470, 307, 17, { colour: muted });
 
-  // Mini bridge: proposal vs. this scenario, bars on one scale
-  const by = 470;
-  const max = Math.max(br.proposalBlocked, br.stillTotal, 1);
-  const bars = [['Proposal blocks', br.proposalBlocked, c.proposed], ['This scenario blocks', br.stillTotal, c.lost]];
-  bars.forEach(([label, v, col], k) => {
-    const yy = by + k * 46;
-    text(label, rx, yy + 8, 18, { colour: muted });
-    const barX = rx + 190, barW = rw - 190 - 90;
-    ctx.fillStyle = col;
-    ctx.fillRect(barX, yy - 12, Math.max(2, (v / max) * barW), 24);
-    text(fmt(v), barX + Math.max(2, (v / max) * barW) + 8, yy + 8, 19, { weight: 700 });
+  // Mini waterfall: what the proposal blocks, less homes added back, plus newly blocked
+  const wx = 792, ww = W - 48 - wx;
+  heading('Homes blocked', wx);
+  const MAX_ADDED = 4;
+  let added = br.added;
+  if (added.length > MAX_ADDED) {
+    added = [...added.slice(0, MAX_ADDED - 1), { label: 'Other changes', homes: added.slice(MAX_ADDED - 1).reduce((n, g) => n + g.homes, 0) }];
+  }
+  const newly = br.newly.reduce((n, g) => n + g.homes, 0);
+  const steps = [{ label: 'Proposed amendments', from: 0, to: br.proposalBlocked, value: fmt(br.proposalBlocked), col: c.proposed }];
+  let cursor = br.proposalBlocked;
+  for (const g of added) {
+    steps.push({ label: g.label, from: cursor - g.homes, to: cursor, value: `−${fmt(g.homes)}`, col: c.saved });
+    cursor -= g.homes;
+  }
+  if (newly) steps.push({ label: 'Newly blocked', from: cursor, to: cursor + newly, value: `+${fmt(newly)}`, col: c.lost });
+  steps.push({ label: 'This scenario', from: 0, to: br.stillTotal, value: fmt(br.stillTotal), col: c.lost });
+  const scale = (ww - 60) / Math.max(br.proposalBlocked, br.stillTotal, 1);
+  steps.forEach((st, k) => {
+    const y = 290 + k * 39;
+    let size = 14;
+    for (ctx.font = `400 ${size}px ${font}`; size > 10 && ctx.measureText(st.label).width > ww; ctx.font = `400 ${--size}px ${font}`);
+    text(st.label, wx, y + 13, size, { colour: muted });
+    const x = wx + st.from * scale;
+    const w = Math.max(2, (st.to - st.from) * scale);
+    ctx.fillStyle = st.col;
+    ctx.fillRect(x, y + 18, w, 15);
+    text(st.value, x + w + 6, y + 31, 15, { weight: 700 });
   });
 
   ctx.fillStyle = rule;

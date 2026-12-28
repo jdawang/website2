@@ -119,6 +119,41 @@ eq('bridge frequent bus + rowTransit adds back 3,642', sumOf(bridgeOf(scenarios.
 // rowTransit does nothing while the ban is off
 eq('rowTransit is ignored when the ban is off', lost({ ban: false, rowTransit: true }), lost({ ban: false }));
 
+// rowCap: the cap stays on the rowhouses rowTransit adds, not on the former RF3 areas
+eq('rowTransit capped at 6', lost({ rowTransit: true, rowCap: 6 }), 5855);
+for (const k of ['cap', 'rowCap']) {
+  const over = (v) => lost({ rowTransit: true, [k]: v });
+  const runs = [6, 8, 0].map(over);
+  console.log(`     ${k} 6, 8, none: ${runs.join(', ')} lost`);
+  eq(`raising ${k} never loses more`, runs.every((x, j) => !j || x <= runs[j - 1]), true);
+}
+eq('rowCap does nothing without rowTransit', lost({ rowCap: 6 }), lost());
+eq('rowCap still applies with no main cap', lost({ rowTransit: true, rowCap: 6, cap: 0 }) > lost({ rowTransit: true, cap: 0 }), true);
+eq('link rowCap round trip', decodeScenario(encodeScenario({ ...PROPOSED, rowTransit: true, rowCap: 8 })).rowCap, 8);
+eq('bridge rowCap: still blocked = summarize', bridgeOf({ rowTransit: true, rowCap: 6 }).br.stillTotal, 5855);
+
+// Site area per dwelling (suites and backyard houses counted), 2024 on
+for (const [site, want] of [[75, 171], [50, 45]]) {
+  const r = score(d, { ...PROPOSED, site, sitePer: 1 });
+  let homes = 0, early = 0;
+  for (let i = 0; i < r.mask.length; i++) {
+    if (!(r.mask[i] & 4)) continue;
+    homes += d.homes[i];
+    if (d.ym[i] < ZBR_START) early++;
+  }
+  eq(`homes failing ${site} m2 per dwelling`, homes, want);
+  eq(`no permit before 2024 fails ${site} m2 per dwelling`, early, 0);
+  for (const redesign of [false, true]) {
+    const { br, lost: l } = bridgeOf({ site, sitePer: 1, redesign });
+    const tag = `bridge site ${site}${redesign ? ' redesign' : ''}`;
+    eq(`${tag}: still blocked = summarize`, br.stillTotal, l);
+    eq(`${tag}: proposal - added + newly = still`, br.proposalBlocked - sumOf(br.added) + sumOf(br.newly), l);
+    console.log(`     ${tag}: ${l} lost; added ${JSON.stringify(br.added.map((x) => [x.label, x.homes]))}; newly ${JSON.stringify(br.newly.map((x) => [x.label, x.homes]))}`);
+  }
+  const link = decodeScenario(encodeScenario({ ...PROPOSED, site, sitePer: 1 }));
+  eq(`link site=${site} per dwelling round trip`, `${link.site},${link.sitePer}`, `${site},1`);
+}
+
 // Outcomes: with redesign, every home the scenario adds back is "saved" (outcome 1), none is orange
 {
   const sc = { ...PROPOSED, redesign: true };
