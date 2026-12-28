@@ -37,8 +37,10 @@ export const PROPOSED = Object.freeze({
   // rules
   ban: true, // rowhouse and apartment ban outside the former RF3 areas
   rowTransit: false, // ... except inside transit areas
+  rowCap: 0, // with rowTransit: unit cap on the rowhouses and apartments it adds (0 = no cap)
   cap: 6, // homes per lot (0 = no cap)
-  site: 150, // m2 of lot per principal dwelling for duplex, row and multi-unit (0 = off)
+  site: 150, // m2 of lot per unit for duplex, row and multi-unit (0 = off)
+  sitePer: 0, // unit counted: 0 = principal dwellings, 1 = every dwelling (suites and backyard houses too)
   parking: true, // parking minimums
   redesign: false, // blocked projects are redesigned to the most homes the rules allow
 });
@@ -49,8 +51,10 @@ export const OPTIONS = Object.freeze({
   lrtR: [400, 600, 800],
   fR: [400, 600, 800],
   ncMin: [1, 2],
-  cap: [6, 0],
-  site: [150, 100, 0],
+  rowCap: [6, 8, 0],
+  cap: [6, 8, 0],
+  site: [150, 100, 75, 50, 0],
+  sitePer: [0, 1],
 });
 
 function inTransit(d, i, s) {
@@ -74,6 +78,7 @@ function parkingRequired(principal, accessory, transit, isRow, isMulti, app2) {
   return principal * rate + accessory * (transit ? 0 : 1);
 }
 const parkingProvided = (homes) => Math.max(PARKING_SITE_MIN, PARKING_PER_HOME * homes);
+const siteNeeded = (s, principal, homes) => s.site * (s.sitePer ? homes : principal);
 
 // Score every permit under scenario `s`.
 // Returns { kept: homes that would still be allowed, mask: reasons failed, transit }.
@@ -100,7 +105,8 @@ export function score(d, s) {
     const rowMulti = isRow || isMulti;
     // Rowhouses and apartments are allowed in the former RF3 areas, and with
     // rowTransit also in transit areas (never in the former RMH areas). rowTransit
-    // only means something while the ban is on.
+    // only means something while the ban is on. Former RF3 rowhouses are uncapped;
+    // those rowTransit adds have their own cap, rowCap, whatever `cap` is.
     const rfLike = base === 1 || (s.ban && s.rowTransit && transit && base === 0);
 
     let m = 0;
@@ -108,14 +114,18 @@ export function score(d, s) {
       const failUse = base === 2 ? !(d.sd[i] === 1 && accessory === 0) : rowMulti && !rfLike;
       if (failUse) m |= FAIL_USE;
     }
-    if (s.cap > 0) {
-      const failCap = base === 2 ? homes > 1 : homes > capLimit && !(rowMulti && rfLike);
-      if (failCap) m |= FAIL_CAP;
+    if (base === 2) {
+      if (s.cap > 0 && homes > 1) m |= FAIL_CAP;
+    } else if (rowMulti && rfLike) {
+      // former RF3 is uncapped; rows rowTransit adds take rowCap
+      if (base !== 1 && s.rowCap > 0 && homes > s.rowCap) m |= FAIL_CAP;
+    } else if (homes > capLimit) {
+      m |= FAIL_CAP;
     }
     if (s.site > 0) {
       const lot = d.lot[i];
       const isDuplex = d.duplex[i] === 1;
-      if ((rowMulti || isDuplex) && d.ym[i] >= ZBR_START && lot !== null && lot < s.site * principal) m |= FAIL_SITE;
+      if ((rowMulti || isDuplex) && d.ym[i] >= ZBR_START && lot !== null && lot < siteNeeded(s, principal, homes)) m |= FAIL_SITE;
     }
     if (s.parking) {
       const need = parkingRequired(principal, accessory, transit, isRow, isMulti, app2);
@@ -134,8 +144,9 @@ export function score(d, s) {
 
 // A blocked project redesigned as a duplex (2 principal dwellings) plus suites and
 // backyard houses: the most homes the cap and the parking minimums allow (at most 6,
-// the duplex with a suite and a backyard house on each half), and 0 if that form then
-// fails site area.
+// the duplex with a suite and a backyard house on each half). If that form then fails
+// site area, it gets 0 where only principal dwellings count, and where every dwelling
+// counts it drops homes until the lot is big enough (a duplex at least).
 const REDESIGN_MAX = 6;
 function redesigned(d, i, s, transit, capLimit) {
   const homes = d.homes[i];
@@ -150,7 +161,12 @@ function redesigned(d, i, s, transit, capLimit) {
   }
   if (h <= 0) return 0;
   const lot = d.lot[i];
-  if (s.site > 0 && d.ym[i] >= ZBR_START && lot !== null && Math.min(h, 2) === 2 && lot < s.site * 2) return 0;
+  if (s.site > 0 && d.ym[i] >= ZBR_START && lot !== null) {
+    if (s.sitePer) {
+      while (h >= 2 && lot < siteNeeded(s, 2, h)) h--;
+      if (h < 2) return 0;
+    } else if (Math.min(h, 2) === 2 && lot < siteNeeded(s, 2, h)) return 0;
+  }
   return h;
 }
 
@@ -267,6 +283,8 @@ export function encodeScenario(s) {
   const parts = [];
   for (const k of Object.keys(PROPOSED)) {
     if (k === 'rowTransit' && !s.ban) continue; // ignored while the ban is off
+    if (k === 'rowCap' && !(s.ban && s.rowTransit)) continue; // nothing to cap
+    if (k === 'sitePer' && !s.site) continue; // ignored with no minimum
     if (s[k] !== PROPOSED[k]) parts.push(`${k}=${typeof s[k] === 'boolean' ? (s[k] ? 1 : 0) : s[k]}`);
   }
   return parts.join('&');
@@ -290,7 +308,7 @@ export function decodeScenario(hash) {
 export const REDESIGNED = 'Redesigned';
 const CHANGE_ORDER = [
   'Parking off', 'Larger transit area (less parking)', 'Rowhouse ban off', 'Rowhouses in transit areas',
-  'No unit cap', 'Cap raised', 'No site area minimum', 'Site area lowered',
+  'No unit cap', 'Cap raised', 'No site area minimum', 'Site area per dwelling', 'Site area lowered',
 ];
 
 const maskName = (m) => REASONS.filter(([b]) => m & b).map(([, n]) => n).join(' + ');
@@ -302,7 +320,9 @@ function clearedBy(d, i, s, cleared) {
   if (cleared & FAIL_CAP) {
     out.add(s.cap === 0 ? 'No unit cap' : d.homes[i] <= s.cap ? 'Cap raised' : 'Rowhouses in transit areas');
   }
-  if (cleared & FAIL_SITE) out.add(s.site === 0 ? 'No site area minimum' : 'Site area lowered');
+  if (cleared & FAIL_SITE) {
+    out.add(s.site === 0 ? 'No site area minimum' : s.sitePer ? 'Site area per dwelling' : 'Site area lowered');
+  }
   return CHANGE_ORDER.filter((c) => out.has(c)).join(' + ');
 }
 
@@ -323,8 +343,11 @@ export function bridge(d, s, result, base) {
       const label = result.mask[i] !== 0 ? REDESIGNED : clearedBy(d, i, s, base.mask[i] & ~result.mask[i]) || 'Other';
       bump(added, label, gain);
     } else if (gain < 0) {
-      // Only a smaller transit area can block a permit the proposal allowed: it then fails parking
-      bump(newly, 'Smaller transit area (more parking)', -gain);
+      // A permit the proposal allowed can lose homes two ways: it drops out of a transit
+      // area and fails parking, or it has too little lot once every dwelling counts
+      const failed = result.mask[i] & ~base.mask[i];
+      const bySite = s.sitePer && s.site > 0 && !(failed & FAIL_PARKING);
+      bump(newly, bySite ? 'Site area per dwelling' : 'Smaller transit area (more parking)', -gain);
     }
     const lost = d.homes[i] - result.kept[i];
     if (lost > 0) {

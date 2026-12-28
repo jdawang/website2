@@ -245,7 +245,7 @@ export function createLandMap(container, theme, cells, files) {
     const lines = [[LAND_CATEGORIES[cat], '', 'strong']];
     // Each cell is every patch of land with the same attributes, across the whole city
     const ha = Number(p.area_ha);
-    if (ha > 0) lines.push([`Land like this, citywide: ${ha < 1 ? '<1' : fmt(ha)} ha${p.parcels > 0 ? ` · ${plural(p.parcels, 'parcel')}` : ''}`, 'rs-muted']);
+    if (ha > 0) lines.push([`Land like this, citywide: ${ha < 1 ? '<1' : fmt(ha)}ha${p.parcels > 0 ? ` · ${plural(p.parcels, 'parcel')}` : ''}`, 'rs-muted']);
     popup?.remove();
     popup = new maplibregl.Popup({ maxWidth: '260px', offset: 8 }).setLngLat(e.lngLat).setDOMContent(popupContent(lines)).addTo(map);
   });
