@@ -9,7 +9,7 @@ link-external-icon: false
 execute:
   cache: false
 draft: false
-image: lots-vs-sprawl.png
+image: "/blog/2026/infill-vs-greenfield/index_files/figure-html/fig-footprint-1.png"
 ---
 
 ```{r}
@@ -20,6 +20,7 @@ library(sf)
 library(gt)
 library(scales)
 library(mountainmathHelpers)
+library(ragg) # draws the figures that use Source Sans 3
 library(jdawangHelpers)
 
 options(
@@ -256,128 +257,6 @@ land_ratio <- land_ha / lots_ha
 ```
 
 ```{r}
-#| label: visual-lots
-#| include: false
-# Shelf-pack each lot, at its true area, into a roughly square block
-pack_lots <- function(areas, aspect = 3) {
-  areas <- sort(areas, decreasing = TRUE)
-  width <- sqrt(areas / aspect)
-  height <- areas / width
-  block_width <- sqrt(sum(areas))
-  x <- 0
-  y <- 0
-  row_height <- height[1]
-  out <- vector("list", length(areas))
-  for (i in seq_along(areas)) {
-    if (x + width[i] > block_width) {
-      x <- 0
-      y <- y - row_height
-      row_height <- height[i]
-    }
-    out[[i]] <- tibble(
-      xmin = x,
-      xmax = x + width[i],
-      ymin = y - height[i],
-      ymax = y
-    )
-    x <- x + width[i]
-  }
-  bind_rows(out)
-}
-
-lot_rects <- pack_lots(drawn$area_m2)
-stopifnot(
-  abs(
-    sum((lot_rects$xmax - lot_rects$xmin) * (lot_rects$ymax - lot_rects$ymin)) /
-      1e4 /
-      lots_ha -
-      1
-  ) <
-    0.01
-)
-
-# River's Edge for shape, scaled to the computed greenfield area
-boundaries <- st_read(
-  "../../../data/City_of_Edmonton_-_Neighbourhoods_20260417.geojson",
-  quiet = TRUE
-) %>%
-  st_transform(map_crs)
-
-outline <- boundaries %>% filter(name == "RIVER'S EDGE") %>% st_geometry()
-outline <- (outline - st_centroid(outline)) *
-  sqrt(land_ha * 1e4 / as.numeric(st_area(outline)))
-stopifnot(abs(as.numeric(st_area(outline)) / 1e4 / land_ha - 1) < 0.01)
-
-gap <- 350
-outline_box <- st_bbox(outline)
-# Place the two shapes side by side with their tops aligned
-outline <- outline +
-  c(max(lot_rects$xmax) + gap - outline_box[["xmin"]], -outline_box[["ymax"]])
-outline_box <- st_bbox(outline)
-
-labels_lots <- tibble(
-  x = c(
-    max(lot_rects$xmax) / 2,
-    mean(c(outline_box[["xmin"]], outline_box[["xmax"]]))
-  ),
-  label = c(
-    str_glue("Infill lots\n{comma(lots_ha, 1)} hectares, already serviced"),
-    str_glue("Greenfield\n{comma(land_ha, 1)} hectares of new land")
-  )
-)
-
-plot_lots <- ggplot() +
-  geom_sf(data = outline, fill = viridis::magma(1, begin = 0.55), colour = NA) +
-  geom_rect(
-    data = lot_rects,
-    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
-    fill = viridis::magma(1, begin = 0.25),
-    colour = "white",
-    linewidth = 0.08
-  ) +
-  geom_text(
-    data = labels_lots,
-    aes(x = x, y = 120, label = label),
-    vjust = 0,
-    family = "Source Sans 3",
-    size = 5,
-    lineheight = 1
-  ) +
-  annotate(
-    "segment",
-    x = 0,
-    xend = 500,
-    y = outline_box[["ymin"]] - 120,
-    linewidth = 1
-  ) +
-  annotate(
-    "text",
-    x = 250,
-    y = outline_box[["ymin"]] - 260,
-    label = "500 m",
-    family = "Source Sans 3",
-    size = 4
-  ) +
-  coord_sf(datum = NA, clip = "off") +
-  labs(x = NULL, y = NULL) +
-  scale_y_continuous(expand = expansion(mult = c(0.02, 0.2))) +
-  theme_map("light")
-
-finishing_space <- theme(
-  plot.background = element_rect(fill = "white", colour = NA),
-  plot.margin = margin(85, 25, 35, 25)
-)
-
-dir.create("_build/figs", showWarnings = FALSE, recursive = TRUE)
-ggsave(
-  "_build/figs/lots.svg",
-  plot_lots + finishing_space,
-  width = 12,
-  height = 6.3
-)
-```
-
-```{r}
 #| label: growth-map-data
 #| include: false
 periods <- bind_rows(
@@ -410,6 +289,12 @@ stopifnot(
   # every period is a full three years
   all(periods$end - periods$start == period_years - 1)
 )
+
+boundaries <- st_read(
+  "../../../data/City_of_Edmonton_-_Neighbourhoods_20260417.geojson",
+  quiet = TRUE
+) %>%
+  st_transform(map_crs)
 
 # The small buffer in and out closes slivers between neighbourhood polygons
 city <- st_union(st_geometry(boundaries)) %>% st_buffer(60) %>% st_buffer(-60)
@@ -665,6 +550,8 @@ approved_labels <- approved_labels %>%
   st_drop_geometry() %>%
   left_join(label_moves, by = "name") %>%
   mutate(x = x + coalesce(dx, 0), y = y + coalesce(dy, 0))
+# The background colour of the theme, to hide the basemap behind the keys
+paper <- theme_map("light")$plot.background$fill
 approved_colour <- "#7fada6"
 approved_key <- tibble(x = 35600, y = 5914350)
 
@@ -751,7 +638,7 @@ map_above <- list(
     size = 3.8,
     lineheight = 0.9,
     colour = "#333333",
-    fill = "white",
+    fill = paper,
     linewidth = 0
   ),
   coord_sf(
@@ -791,7 +678,7 @@ overflow_layers <- function(overflow) {
       y = 5912250
     )
   list(
-    annotate("rect", xmin = min(patches$x - patches$width / 2) - 200, xmax = 44400, ymin = 5911330, ymax = 5913750, fill = "white"),
+    annotate("rect", xmin = min(patches$x - patches$width / 2) - 200, xmax = 44400, ymin = 5911330, ymax = 5913750, fill = paper),
     geom_tile(data = patches, aes(x, y, width = width, fill = period), height = height, colour = NA),
     geom_text(
       data = patches %>% filter(width >= 900), aes(x, y, label = period),
@@ -845,17 +732,26 @@ plot_by_year <- function(growth, amounts, overflow = filled$overflow) {
     scale_fill_manual(values = colours, guide = "none")
 }
 
-ggsave("_build/figs/growth-map.svg", plot_map + finishing_space, width = 10, height = 11.8)
-ggsave(
-  "_build/figs/growth-map-yearly.svg",
-  plot_by_year(growth_extra, years_extra) + finishing_space,
-  width = 10, height = 10.4
-)
-ggsave(
-  "_build/figs/growth-map-yearly-all.svg",
-  plot_by_year(growth_all, years_all, filled_all$overflow) + finishing_space,
-  width = 10, height = 10.4
-)
+# Add the headline type to a finished map
+add_headline <- function(plot, title, subtitle, source) {
+  plot +
+    labs(title = title, subtitle = subtitle, caption = source) +
+    theme(
+      text = element_text(family = "Source Sans 3"),
+      plot.title.position = "plot",
+      plot.caption.position = "plot",
+      plot.title = element_text(
+        size = 28, face = "bold", margin = margin(l = 5, b = 8)
+      ),
+      plot.subtitle = element_text(size = 15, margin = margin(l = 5, b = 17)),
+      plot.caption = element_text(
+        size = 10, hjust = 0, margin = margin(l = 5, t = 22)
+      ),
+      plot.margin = margin(18, 25, 10, 25)
+    )
+}
+
+map_source <- "Jacob Dawang. City of Edmonton Open Data and neighbourhood structure plans. Map: OpenStreetMap contributors"
 ```
 
 ```{r}
@@ -865,8 +761,9 @@ ggsave(
 # The city is cut into 1 ha cells. A cell counts from the year of the earliest
 # building on or beside it, and gaps such as roads, parks and schools up to about
 # 600 m across are filled in. Farms and the river valley are left out
-footprint_from <- 1970
 last_built <- 2025 # the last full year on the property roll
+# as many years of history as of projection, so the chart is centred on last_built
+footprint_from <- 2 * last_built - max(projection_years)
 cell_m <- 100
 
 buildings <- parcels %>%
@@ -1095,15 +992,166 @@ plans %>%
 
 ## The same homes, two footprints {#sec-footprint}
 
-The infill homes went onto land that already had streets, pipes and bus routes. The lots below hold the same number of homes as the extra infill, and cover `r comma(lots_ha, 1)` hectares between them. Building those homes in new neighbourhoods would take `r number(land_ratio, 1)` times as much land, none of it serviced yet.
+The infill homes went onto land that already had streets, pipes and bus routes. Lots holding as many homes as the extra infill cover `r comma(lots_ha, 1)` hectares between them. Building those homes in new neighbourhoods would take `r number(land_ratio, 1)` times as much land, none of it serviced yet.
 
-![The lots are a random sample of `r comma(nrow(drawn))` redeveloped infill lots holding `r comma(total_extra, 100)` homes, each drawn at its true area. The greenfield shape borrows River's Edge's outline, scaled to `r comma(land_ha, 10)` hectares.](lots-vs-sprawl.png){#fig-footprint fig-alt="A tight block of small infill lots beside a greenfield shape several times its size, both drawn to the same scale."}
+```{r}
+#| label: fig-footprint
+#| fig-cap: !expr |
+#|   str_glue("Both squares are drawn to the same scale. Infill is the combined area of a random sample of {comma(nrow(drawn))} redeveloped lots holding {comma(total_extra, 100)} homes. Greenfield is the gross land for the same homes at {number(density, 0.1)} homes per hectare, the density planned across developing neighbourhoods.")
+#| fig-alt: "Two solid squares drawn to the same scale. The square of land used by infill is several times smaller than the square of new suburban land needed for the same number of homes."
+#| fig-width: 12
+#| fig-height: 6.3
+#| dev: ragg_png
+#| dev.args: !expr 'list(background = theme_map("light")$plot.background$fill)'
+# Side lengths in metres, with the two squares sharing a baseline
+gap <- 450
+squares <- tibble(
+  type = c("Infill", "Greenfield"),
+  ha = c(lots_ha, land_ha),
+  side = sqrt(ha * 1e4),
+  xmin = c(0, side[1] + gap),
+  label = str_glue("{type}\n{comma(ha, 1)} hectares")
+) %>%
+  mutate(label = if_else(
+    type == "Greenfield",
+    str_c(label, "\nat ", number(density, 0.1), " homes per hectare"),
+    label
+  ))
+# A panel 2.5 times as wide as it is tall fills the image, which keeps the
+# headline at its left edge
+ylim <- c(-350, max(squares$side) * 1.4)
+xlim <- (max(squares$xmin + squares$side) + c(-1, 1) * diff(ylim) * 2.5) / 2
+
+ggplot(squares) +
+  geom_rect(aes(xmin = xmin, xmax = xmin + side, ymin = 0, ymax = side, fill = type)) +
+  geom_text(
+    aes(x = xmin + side / 2, y = side + 80, label = label),
+    vjust = 0, size = 5, lineheight = 1, family = "Source Sans 3"
+  ) +
+  annotate("segment", x = 0, xend = 500, y = -120, linewidth = 1) +
+  annotate(
+    "text", x = 250, y = -260, label = "500 m",
+    size = 4, family = "Source Sans 3"
+  ) +
+  scale_fill_manual(
+    values = c(
+      Infill = viridis::magma(1, begin = 0.25),
+      Greenfield = viridis::magma(1, begin = 0.55)
+    ),
+    guide = "none"
+  ) +
+  coord_equal(xlim = xlim, ylim = ylim, expand = FALSE, clip = "off") +
+  labs(
+    title = "The same homes, two footprints",
+    subtitle = "Land for Edmonton's extra infill homes since 2024, and for the same homes in new suburbs",
+    caption = "Jacob Dawang. City of Edmonton Open Data and neighbourhood structure plans",
+    x = NULL, y = NULL
+  ) +
+  theme_map("light") +
+  theme(
+    text = element_text(family = "Source Sans 3"),
+    plot.title.position = "plot",
+    plot.caption.position = "plot",
+    plot.title = element_text(size = 28, face = "bold", hjust = 0, margin = margin(b = 8)),
+    plot.subtitle = element_text(size = 15, hjust = 0, margin = margin(b = 17)),
+    plot.caption = element_text(size = 10, hjust = 0, margin = margin(t = 16)),
+    plot.margin = margin(18, 25, 10, 25)
+  )
+```
 
 ## What it looks like as the years go by {#sec-growth}
 
 Without the extra infill, the city would have needed new land every year. The map adds it three years at a time on the farmland south of 41 Avenue SW, at its true size. Later years use the homes Edmonton will need for its forecast population, split between infill and greenfield the way `r max(reform_years)` permits were. By `r max(projection_years)`, the total reaches `r comma(projected_ha, 100)` hectares, or `r percent(projected_ha / city_ha, 0.1)` of the city's area. On this map, it takes up `r percent(projected_ha / area_ha(land_between(row_edges[1], row_edges[5])), 1)` of the buildable land annexed between Highway 2 and the river valley.
 
-![Greenfield land for each three years of extra infill homes. The neighbourhoods are drawn around the river valley, creek ravines and highway, but their shapes and location are illustrative, not planned. Neighbourhoods in teal already have a Council-approved structure plan and are still building out; the year is when Council first adopted it. Periods after `r max(reform_years)` are projected from the City's population forecasts.](growth-map.png){#fig-growth fig-alt="Map of Edmonton from downtown to its southern limit. Neighbourhood-shaped patches in nine colours, one for each three-year period from 2024 to 2050, fill the farmland south of 41 Avenue SW from Highway 2 west to the North Saskatchewan River valley. Neighbourhoods already approved, in teal, lie just north of them and along the west and southeast edges of the city."}
+```{r}
+#| label: fig-growth
+#| fig-cap: !expr |
+#|   str_glue("Greenfield land for each three years of extra infill homes. The neighbourhoods are drawn around the river valley, creek ravines and highway, but their shapes and location are illustrative, not planned. Neighbourhoods in teal already have a Council-approved structure plan and are still building out; the year is when Council first adopted it. Periods after {max(reform_years)} are projected from the City's population forecasts.")
+#| fig-alt: "Map of Edmonton from downtown to its southern limit. Neighbourhood-shaped patches in nine colours, one for each three-year period from 2024 to 2050, fill the farmland south of 41 Avenue SW from Highway 2 west to the North Saskatchewan River valley. Neighbourhoods already approved, in teal, lie just north of them and along the west and southeast edges of the city."
+#| fig-width: 10
+#| fig-height: 11.8
+#| dev: ragg_png
+#| dev.args: !expr list(background = paper)
+add_headline(
+  plot_map,
+  title = "The land we would need without the extra infill",
+  subtitle = "Greenfield land added every three years, to scale. The location is illustrative",
+  source = map_source
+)
+```
+
+```{r}
+#| label: fig-growth-yearly
+#| fig-cap: !expr |
+#|   str_glue("The same land for the extra infill homes, one year at a time. Shapes and locations are illustrative, and years after {max(reform_years)} are projected.")
+#| fig-alt: "Map of south Edmonton with greenfield land for each year from 2024 to 2050, each patch labelled with its year, between Highway 2 and the North Saskatchewan River."
+#| fig-width: 10
+#| fig-height: 10.4
+#| dev: ragg_png
+#| dev.args: !expr list(background = paper)
+add_headline(
+  plot_by_year(growth_extra, years_extra),
+  title = "The land we would need without the extra infill",
+  subtitle = "Greenfield land added each year, to scale. 2027 onward is projected, and the location is illustrative",
+  source = map_source
+)
+```
+
+```{r}
+#| label: fig-growth-yearly-all
+#| fig-cap: !expr |
+#|   str_glue("Greenfield land for all infill homes, apartments included, one year at a time. Shapes and locations are illustrative, and years after {max(reform_years)} are projected.")
+#| fig-alt: "Map of south Edmonton with greenfield land for each year from 2024 to 2050, each patch labelled with its year. It covers much more of the undeveloped land than the extra infill alone, on both sides of Highway 2 and west of the river."
+#| fig-width: 10
+#| fig-height: 10.4
+#| dev: ragg_png
+#| dev.args: !expr list(background = paper)
+add_headline(
+  plot_by_year(growth_all, years_all, filled_all$overflow),
+  title = "The land we would need without infill",
+  subtitle = "Greenfield land each year, apartments included, to scale. 2027 onward is projected. Location is illustrative",
+  source = map_source
+)
+```
+
+```{r}
+#| label: fig-land-totals
+#| fig-cap: !expr |
+#|   str_glue("Greenfield land the maps above add from {min(reform_years)} to {max(projection_years)}, beside the total area of the neighbourhoods in teal. Small-scale infill counts only homes beyond the earlier pace, while all infill counts every home. The teal neighbourhoods are measured by their full boundaries, including parts already built.")
+#| fig-alt: "Three horizontal bars in hectares comparing the land avoided by extra small-scale infill, the land avoided by all infill, and the total area of already approved new neighbourhoods. The two infill bars are split into permitted and projected land."
+#| fig-width: 8
+#| fig-height: 4
+bar_names <- c(
+  "Extra small-scale infill",
+  "All infill, apartments included",
+  "All approved new neighbourhoods"
+)
+land_parts <- c("Permitted", "Projected", "Approved neighbourhoods")
+land_totals <- bind_rows(
+  years_extra %>% mutate(bar = bar_names[1]),
+  years_all %>% mutate(bar = bar_names[2])
+) %>%
+  mutate(part = if_else(year %in% reform_years, land_parts[1], land_parts[2])) %>%
+  summarise(ha = sum(ha), .by = c(bar, part)) %>%
+  bind_rows(tibble(bar = bar_names[3], part = land_parts[3], ha = area_ha(approved))) %>%
+  mutate(bar = factor(bar, rev(bar_names)), part = factor(part, land_parts))
+
+land_totals %>%
+  ggplot(aes(ha, bar)) +
+  geom_col(aes(fill = part), position = position_stack(reverse = TRUE)) +
+  geom_text(
+    data = land_totals %>% summarise(ha = sum(ha), .by = bar),
+    aes(label = str_c(comma(ha, 10), " ha")),
+    hjust = -0.1, size = 3.8, family = "Source Sans Pro"
+  ) +
+  scale_x_continuous(labels = label_comma(), expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    x = "Hectares of land", y = NULL, fill = NULL,
+    caption = "Jacob Dawang, City of Edmonton Open Data and neighbourhood structure plans"
+  ) +
+  theme_jd("light") +
+  theme(legend.position = "top", panel.grid.major.y = element_blank())
+```
 
 ## How much outward growth does infill avoid?
 
@@ -1116,7 +1164,7 @@ Without small-scale infill, it would reach `r round((end_area$ha + end_area$smal
 ```{r}
 #| label: fig-developed
 #| fig-cap: "Developed area of Edmonton, excluding the river valley, estimated from building ages on the property roll. Percentages are the share of outward growth since 2024 that infill avoids."
-#| fig-alt: "Area chart of Edmonton's developed area from 1970 to 2050. It rises steadily to about 450 square kilometres in 2025, then continues as a projection. Two wedges open above it after 2024, showing the extra land needed without small-scale infill and without any infill."
+#| fig-alt: "Area chart of Edmonton's developed area from 2000 to 2050. It rises steadily to about 450 square kilometres in 2025, then continues as a projection. Two wedges open above it after 2024, showing the extra land needed without small-scale infill and without any infill."
 #| fig-width: 8
 #| fig-height: 5.6
 area_layers <- c("Developed area", "Avoided by small-scale infill", "Avoided by apartments")
@@ -1154,11 +1202,69 @@ area_by_year %>%
     values = set_names(c("#c9bfd1", "#7a2182", "#f1605d"), area_layers),
     breaks = area_layers
   ) +
-  scale_x_continuous(breaks = seq(1970, 2050, 10), expand = c(0, 0)) +
+  scale_x_continuous(breaks = seq(footprint_from, end_year, 10), expand = c(0, 0)) +
   scale_y_continuous(limits = c(0, 760), expand = c(0, 0)) +
   coord_cartesian(xlim = c(footprint_from, end_year), clip = "off") +
   labs(
     x = NULL, y = "Square kilometres", fill = NULL,
+    caption = "Jacob Dawang, City of Edmonton Open Data"
+  ) +
+  theme_jd("light") +
+  theme(legend.position = "top", plot.margin = margin(5, 155, 5, 5))
+```
+
+```{r}
+#| label: fig-developed-indexed
+#| fig-cap: "Developed area of Edmonton compared with 2025, which is 100%. Percentages in brackets are the share of outward growth since 2024 that infill avoids."
+#| fig-alt: "Area chart of Edmonton's developed area from 2000 to 2050 as a percentage of its 2025 size. It rises to 100% in 2025, then continues as a projection. Two wedges open above it after 2024, showing the extra land needed without small-scale infill and without any infill."
+#| fig-width: 8
+#| fig-height: 5.6
+# Each area as a percentage of the developed area in the last full year
+indexed <- function(ha) ha / ha_in(last_built) * 100
+end_index <- indexed(end_area$ha + c(0, end_area$small, end_area$all))
+index_max <- ceiling(max(end_index) / 25) * 25 + 25
+index_labels <- tibble(
+  # spread around the middle line so the labels don't overlap
+  y = end_index[2] + c(-0.095, 0, 0.095) * index_max,
+  label = c(
+    str_glue("With infill\n{round(end_index[1])}%"),
+    str_glue("No small-scale infill\n{round(end_index[2])}% ({percent(avoided_share(end_year, 'small'), 1)} avoided)"),
+    str_glue("No infill at all\n{round(end_index[3])}% ({percent(avoided_share(end_year, 'all'), 1)} avoided)")
+  )
+)
+
+area_by_year %>%
+  transmute(year, ha, small, apartments = all - small) %>%
+  pivot_longer(-year, names_to = "layer", values_to = "ha") %>%
+  mutate(layer = factor(layer, c("apartments", "small", "ha"), rev(area_layers))) %>%
+  # the wedges start where the scenarios split from what happened
+  filter(layer == area_layers[1] | year >= min(reform_years) - 1) %>%
+  ggplot(aes(year, indexed(ha))) +
+  geom_area(aes(fill = layer), stat = "identity", colour = "white", linewidth = 0.4) +
+  geom_vline(xintercept = last_built, linetype = "dashed", colour = "#5b3a5e") +
+  annotate(
+    "text",
+    x = last_built - 1, y = index_max * 0.97, label = str_glue("Projected after {last_built}"),
+    hjust = 1, size = 3.8, colour = "#5b3a5e", family = "Source Sans Pro"
+  ) +
+  geom_text(
+    data = index_labels,
+    aes(x = end_year + 1, y = y, label = label),
+    hjust = 0, size = 3.7, lineheight = 0.95, colour = "#3b2540",
+    family = "Source Sans Pro"
+  ) +
+  scale_fill_manual(
+    values = set_names(c("#c9bfd1", "#7a2182", "#f1605d"), area_layers),
+    breaks = area_layers
+  ) +
+  scale_x_continuous(breaks = seq(footprint_from, end_year, 10), expand = c(0, 0)) +
+  scale_y_continuous(
+    limits = c(0, index_max), breaks = seq(0, index_max, 25),
+    labels = label_percent(scale = 1), expand = c(0, 0)
+  ) +
+  coord_cartesian(xlim = c(footprint_from, end_year), clip = "off") +
+  labs(
+    x = NULL, y = str_glue("Developed area ({last_built} = 100%)"), fill = NULL,
     caption = "Jacob Dawang, City of Edmonton Open Data"
   ) +
   theme_jd("light") +
