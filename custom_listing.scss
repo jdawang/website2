@@ -1,0 +1,11 @@
+/*-- scss:rules --*/
+// Blog listing thumbnails: one shape for every post, so tall images don't leave gaps
+div.quarto-post .thumbnail img {
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+}
+
+// Generated charts and maps: show the whole figure, don't crop titles
+div.quarto-post .thumbnail img[src*="figure-html"] {
+  object-fit: contain;
+}

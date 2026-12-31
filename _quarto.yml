@@ -14,7 +14,7 @@ execute:
 
 website:
   title: "Jacob Dawang"
-  image: files/profile.png
+  image: files/profile.jpg
   site-url: "https://jacobdawang.com"
   repo-url: "https://github.com/jdawang/website2"
   repo-actions: source
@@ -43,8 +43,8 @@ website:
 format:
   html:
     theme:
-      light: [cosmo, custom_styles.scss]
-      dark: [cosmo, custom_styles_dark.scss]
+      light: [cosmo, custom_styles.scss, custom_listing.scss]
+      dark: [cosmo, custom_styles_dark.scss, custom_listing.scss]
     toc: false
     respect-user-color-scheme: true
 

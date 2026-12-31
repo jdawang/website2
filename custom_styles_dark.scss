@@ -11,4 +11,16 @@ $link-color: #75AADB;
 // Code blocks
 $code-block-bg-alpha: -.8;
 
+// Inline code: the default dark purple is unreadable on a dark background
+$code-color: #e3b8ff;
+$code-bg: #4a4b4c;
+$pre-color: $body-color;  // plain code blocks share that background
+
 $footer-bg: $navbar-bg;
+
+/*-- scss:rules --*/
+// The citation block's BibTeX is otherwise dark text on a dark background
+pre.quarto-appendix-bibtex,
+pre.quarto-appendix-bibtex code.sourceCode {
+  color: $body-color;
+}
