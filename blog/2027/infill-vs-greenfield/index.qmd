@@ -1,0 +1,1920 @@
+---
+title: "What if small-scale infill was built as sprawl instead?"
+date: "2027-01-01"
+author: "Jacob Dawang"
+categories: [housing, edmonton, zoning, sprawl]
+description: "The incremental small-scale infill from the Zoning Bylaw Renewal, if built as sprawl over the next few decades, would develop a land area equal to that of all of West Edmonton south of Stony Plain Road. As Danielle Smith brings down the rowhome ban hammer, we could be locking in this future."
+link-external-newwindow: true
+link-external-icon: false
+execute:
+  cache: false
+draft: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(sf)
+library(jdawangHelpers)
+library(mountainmathHelpers)
+
+options(
+  cancensus.api_key = Sys.getenv("CM_API_KEY"),
+  cancensus.cache_path = Sys.getenv("CM_CACHE_PATH"),
+  tongfen.cache_path = Sys.getenv("TONGFEN_CACHE_PATH"),
+  nextzen_API_key = Sys.getenv("NEXTZEN_API_KEY")
+)
+
+bp_cache <- path.expand(Sys.getenv("EDMONTON_BP_CACHE_PATH"))
+permit_end <- as.Date("2026-12-22")
+# The last three full years before parking minimums ended on July 2, 2020. A rollback
+# brings them back, so later years aren't a fair guide to what it would allow
+baseline_years <- 2017:2019
+reform_years <- 2024:2026
+projection_years <- 2027:2050
+infill_types <- c(
+  "Backyard House",
+  "Duplex to Fourplex",
+  "Fiveplex to Eightplex",
+  "9+ Row House"
+)
+inner_areas <- c("Downtown", "Mature", "Between mature and Henday")
+map_crs <- 3776
+
+# City of Edmonton, report CR_2705: projected shortfall of the three Urban Growth
+# Areas over 50 years, and the homes they were planned to hold
+iimp_shortfall <- 1.4e9
+iimp_homes <- 76940
+
+# Areas are worked out in hectares, as in the plans, and shown in square kilometres
+km2 <- function(ha, accuracy = 0.1) scales::comma(ha / 100, accuracy)
+
+# River valley and ravine areas in the City's neighbourhoods, but not Glenridding
+# Ravine, which is a real neighbourhood
+valley_pattern <- "RIVER VALLEY|RAVINE (NORTH|SOUTH|TWIN BROOKS)|^BLACKMUD CREEK RAVINE|^MILL CREEK RAVINE"
+
+# Structure plan statistics, and every new neighbourhood with an approved plan. Allard,
+# Callaghan (2024) and Secord (2026) have since been repealed: these are their last figures
+nsp_stats <- read_csv("nsp-stats.csv", show_col_types = FALSE)
+approved_plans <- read_csv(
+  "approved-plans.csv",
+  col_types = cols(adopted = col_character())
+)
+```
+
+```{r}
+#| label: fetch-helpers
+#| include: false
+# Run `value` only if it isn't saved yet, then save what it returns. The file name
+# includes a hash of `key`, so changing a URL or query fetches again. Delete the
+# file to refresh it
+cache_fetch <- function(name, key, value) {
+  stopifnot(dir.exists(bp_cache))
+  path <- file.path(
+    bp_cache,
+    str_c(name, "_", str_sub(rlang::hash(key), 1, 8), ".rds")
+  )
+  if (!file.exists(path)) {
+    force(value) # so that a failed download doesn't leave an empty file
+    saveRDS(value, path)
+  }
+  readRDS(path)
+}
+
+download_temp <- function(url, fileext) {
+  old <- options(timeout = 300)
+  on.exit(options(old))
+  path <- tempfile(fileext = fileext)
+  download.file(url, path, mode = "wb", quiet = TRUE)
+  path
+}
+
+# OpenStreetMap elements matching an Overpass query
+fetch_osm <- function(name, query) {
+  cache_fetch(name, query, {
+    response <- str_c(
+      "https://overpass-api.de/api/interpreter?data=",
+      URLencode(query, reserved = TRUE)
+    ) %>%
+      download_temp(".json") %>%
+      jsonlite::fromJSON(simplifyVector = FALSE)
+    # Overpass reports a timeout as a remark on an otherwise successful response
+    stopifnot(is.null(response$remark), length(response$elements) > 0)
+    response$elements
+  })
+}
+
+osm_lines <- function(ways) {
+  map(ways, function(x) {
+    points <- compact(x$geometry)
+    st_linestring(cbind(map_dbl(points, "lon"), map_dbl(points, "lat")))
+  }) %>%
+    st_sfc(crs = 4326) %>%
+    st_transform(map_crs)
+}
+
+# The area enclosed by a set of lines
+enclosed <- function(lines) {
+  lines %>%
+    st_union() %>%
+    st_polygonize() %>%
+    st_collection_extract("POLYGON") %>%
+    st_union() %>%
+    st_make_valid()
+}
+
+# The area of an OpenStreetMap way, or of a relation made of many ways
+osm_area <- function(x) {
+  if (x$type == "way") {
+    return(enclosed(osm_lines(list(x))))
+  }
+  ring <- function(role) {
+    members <- keep(x$members, function(m) {
+      m$type == "way" && m$role == role && length(compact(m$geometry)) > 1
+    })
+    if (length(members) == 0) NULL else enclosed(osm_lines(members))
+  }
+  outer <- ring("outer")
+  inner <- ring("inner")
+  if (is.null(outer) || is.null(inner)) outer else st_difference(outer, inner)
+}
+osm_areas <- function(elements) {
+  map(elements, osm_area) %>% compact() %>% reduce(c) %>% st_union()
+}
+```
+
+```{r}
+#| label: parcels
+#| include: false
+parcels <- get_edmonton_property_information(cache_dir = bp_cache)
+```
+
+```{r}
+#| label: permits
+#| include: false
+permits <- get_edmonton_building_permit_data(
+  cache_dir = bp_cache,
+  end_date = as.character(permit_end)
+) %>%
+  filter_edmonton_residential() %>%
+  add_edmonton_project_type() %>%
+  add_edmonton_neighbourhood_type()
+last_permit <- permits %>% pull(date_issued) %>% max()
+
+rs_parcels <- parcels %>% filter(zoning == "RS") %>% pull(account_number)
+
+# Every new home goes in exactly one group:
+# - greenfield: outside the Henday, or in a neighbourhood in approved-plans.csv. This is
+#   what grows the city outward
+# - small: plexes, rowhouses and backyard homes on lots zoned RS today. Older permits
+#   often keep the lot's old zone, such as RF3, so check the property roll too
+# - multi: the same types of homes in other zones
+# - apartments, in any zone
+# - other: single detached houses and additions, most of them replacements
+homes_permitted <- permits %>%
+  filter(units_added >= 1, year >= 2016) %>%
+  match_permits_to_parcels(parcels) %>%
+  st_drop_geometry() %>%
+  mutate(
+    # Cashman permits have no location. All of it is outside the Henday
+    neighbourhood_type = if_else(
+      neighbourhood %in% "CASHMAN",
+      "Outside Henday",
+      as.character(neighbourhood_type)
+    ),
+    on_rs_lot = coalesce(zoning == "RS", FALSE) |
+      account_number %in% rs_parcels,
+    group = case_when(
+      neighbourhood %in% approved_plans$neighbourhood ~ "greenfield",
+      !neighbourhood_type %in% inner_areas ~ "greenfield",
+      project_type %in% infill_types & on_rs_lot ~ "small",
+      project_type %in% infill_types ~ "multi",
+      project_type == "9+ Apartment" ~ "apartments",
+      .default = "other"
+    )
+  )
+stopifnot(!anyNA(pull(homes_permitted, neighbourhood_type)))
+
+homes_by_group <- homes_permitted %>%
+  group_by(year, group) %>%
+  summarize(homes = sum(units_added), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = homes, values_fill = 0) %>%
+  mutate(total = greenfield + small + multi + apartments + other)
+
+baseline <- homes_by_group %>% filter(year %in% baseline_years)
+baseline_homes <- baseline %>% pull(small) %>% mean()
+incremental <- homes_by_group %>%
+  filter(year %in% reform_years) %>%
+  mutate(extra = small - baseline_homes)
+
+total_homes <- incremental %>% pull(small) %>% sum()
+total_extra <- incremental %>% pull(extra) %>% sum()
+
+# The incremental homes if the earlier pace had grown with the rest of the city's housing
+baseline_share <- sum(baseline$small) / sum(baseline$total)
+total_extra_by_share <- total_homes - baseline_share * sum(incremental$total)
+
+# From the zoning amendments post's test of each permit against the proposed rules
+# (projects/rs-rollback-scenarios/rules.js, permits to December 5, 2026): the homes a
+# year from 2024-2026 permits that would still be allowed as permitted
+rules_allowed_now <- (917 + 987 + 844) / 3
+
+stopifnot(
+  # every home is counted once
+  nrow(incremental) == length(reform_years),
+  nrow(baseline) == length(baseline_years),
+  sum(homes_by_group$total) == sum(homes_permitted$units_added)
+)
+```
+
+```{r}
+#| label: population-projections
+#| include: false
+# Alberta Treasury Board and Finance's July 2026 projections, medium scenario (the
+# only one published for local areas), added up over Edmonton's local areas
+# https://open.alberta.ca/opendata/alberta-population-projections-2026-2051
+projections_url <- str_c(
+  "https://open.alberta.ca/dataset/0a312cd4-2d3f-49b2-8f94-edb19a70742e/resource/",
+  "27356952-4ac4-4d2e-9ba5-0808ef548768/download/",
+  "tbf-alberta-population-projections-2026-2051-lga.xlsx"
+)
+projection_areas <- cache_fetch(
+  "alberta_population_projections",
+  projections_url,
+  {
+    workbook <- download_temp(projections_url, ".xlsx")
+    readxl::excel_sheets(workbook) %>%
+      keep(function(sheet) str_starts(str_to_upper(sheet), "EDMONTON")) %>%
+      set_names() %>%
+      map(function(sheet) {
+        readxl::read_excel(
+          workbook,
+          sheet = sheet,
+          skip = 2,
+          .name_repair = "minimal"
+        )[1:3]
+      }) %>%
+      list_rbind(names_to = "area")
+  }
+) %>%
+  filter(Gender == "All") %>%
+  transmute(area, year = as.integer(Year), population = as.numeric(Total))
+stopifnot(
+  # "Edmonton's 15 local areas"
+  n_distinct(pull(projection_areas, area)) == 15,
+  nrow(projection_areas) == 15 * length(2021:2051),
+  !anyNA(projection_areas)
+)
+
+province <- projection_areas %>%
+  group_by(year) %>%
+  summarize(province = sum(population), .groups = "drop") %>%
+  arrange(year)
+```
+
+```{r}
+#| label: housing-demand
+#| include: false
+# Homes the city needs each year:
+# - to 2030, households and population (thousands) in the City's Spring 2026 outlook
+# - from there, the growth rates in the province's July 2026 projections for
+#   Edmonton's 15 local areas
+# - people added for each household added in the Edmonton region from 2024 to 2044, in
+#   the EMRB Growth Plan Review's medium scenario (Regional Housing Needs Assessment,
+#   2026, tables 16 and 25 and figures 46 and 50)
+outlook <- tibble(
+  year = 2026:2030,
+  population = c(1259.9, 1282.3, 1306.5, 1330.9, 1355.0) * 1000,
+  households = c(496.0, 506.5, 517.4, 528.3, 539.3) * 1000
+)
+outlook_end <- outlook %>% pull(year) %>% max()
+people_per_home <- (2049859 - 1590831) / (829341 - 599310)
+people_per_home_outlook <- diff(range(outlook$population)) /
+  diff(range(outlook$households))
+
+stopifnot(
+  # the two forecasts agree where they overlap, so they can be joined in 2030
+  outlook %>%
+    inner_join(province, by = join_by(year)) %>%
+    with(
+      length(year) == nrow(outlook) &&
+        all(abs(province / population - 1) < 0.01)
+    )
+)
+
+demand <- tibble(year = min(outlook$year):max(projection_years)) %>%
+  left_join(outlook, by = join_by(year)) %>%
+  left_join(province, by = join_by(year)) %>%
+  mutate(
+    population = coalesce(
+      population,
+      last(outlook$population) * province / province[year == outlook_end]
+    ),
+    homes = if_else(
+      year <= outlook_end,
+      households - lag(households),
+      (population - lag(population)) / people_per_home
+    )
+  ) %>%
+  filter(year > min(outlook$year))
+stopifnot(all(demand$year == projection_years), all(demand$homes > 0))
+homes_needed <- function(to) {
+  demand %>% filter(year <= to) %>% pull(homes) %>% sum()
+}
+projected_population <- function(y) {
+  demand %>% filter(year == y) %>% pull(population)
+}
+
+# Permits so far, then the homes needed each year split among the groups the way `split`
+# is. `extra` is small-scale infill beyond the earlier pace, which stays the same number
+# of homes every year. `infill` is all infill
+project_housing <- function(split) {
+  shares <- split %>%
+    summarize(across(c(greenfield, small, multi, apartments, other), sum)) %>%
+    mutate(across(everything(), function(x) x / sum(split$total)))
+  bind_rows(
+    incremental %>%
+      select(year, greenfield, small, multi, apartments, other) %>%
+      mutate(projected = FALSE),
+    demand %>%
+      select(year, homes) %>%
+      cross_join(shares) %>%
+      mutate(across(names(shares), function(x) x * homes), projected = TRUE) %>%
+      select(-homes)
+  ) %>%
+    mutate(extra = small - baseline_homes, infill = small + multi + apartments)
+}
+# Not 2024, when the new zoning was still ramping up
+split_years <- 2025:2026
+housing <- project_housing(incremental %>% filter(year %in% split_years))
+
+stopifnot(
+  all(housing$extra > 0),
+  # the projected groups add up to the homes needed
+  housing %>%
+    filter(projected) %>%
+    with(all(abs(greenfield + infill + other - demand$homes) < 0.01))
+)
+```
+
+```{r}
+#| label: neighbourhood-plans
+#| include: false
+plans <- nsp_stats %>% mutate(density = homes / gross_ha)
+
+density <- sum(plans$homes) / sum(plans$gross_ha)
+people_density <- sum(plans$population) / sum(plans$gross_ha) * 100
+density_developable <- sum(plans$homes) / sum(plans$developable_ha)
+density_quartiles <- quantile(plans$density, c(0.25, 0.75))
+typical_homes <- median(plans$homes)
+typical_ha <- median(plans$gross_ha)
+
+land_ha <- total_extra / density
+land_developable_ha <- total_extra / density_developable
+land_range_ha <- rev(total_extra / density_quartiles)
+n_typical <- total_extra / typical_homes
+
+rivers_edge <- plans %>% filter(neighbourhood == "RIVER'S EDGE")
+
+stopifnot(
+  anyDuplicated(plans$neighbourhood) == 0,
+  all(plans$developable_ha <= plans$gross_ha)
+)
+```
+
+```{r}
+#| label: cost
+#| include: false
+shortfall_per_home <- iimp_shortfall / iimp_homes
+shortfall <- shortfall_per_home * total_extra
+```
+
+```{r}
+#| label: basemap
+#| include: false
+# Highways, creeks and water from OpenStreetMap, to work out where homes could go. The
+# growth maps draw their own basemap with layers_map_base()
+basemap_elements <- fetch_osm(
+  "osm_infill_basemap",
+  '[out:json][timeout:100][bbox:53.32,-113.76,53.62,-113.28];
+(way["highway"~"^(motorway|trunk|primary|secondary)$"];
+way["highway"~"^(tertiary|unclassified)$"](53.325,-113.72,53.40,-113.36);
+way["waterway"~"^(river|stream)$"];
+way["natural"="water"];relation["natural"="water"];
+way["natural"="wood"](53.325,-113.72,53.40,-113.36););
+out geom;'
+)
+basemap_frame <- st_bbox(
+  c(xmin = 16000, xmax = 46000, ymin = 5909500, ymax = 5938500),
+  crs = st_crs(map_crs)
+) %>%
+  st_as_sfc()
+
+osm_tag <- function(items, key) {
+  map_chr(items, function(x) x$tags[[key]] %||% NA_character_)
+}
+basemap_ways <- basemap_elements %>%
+  keep(function(x) x$type == "way" && length(x$geometry) > 1)
+basemap_ways <- st_sf(
+  highway = osm_tag(basemap_ways, "highway"),
+  waterway = osm_tag(basemap_ways, "waterway"),
+  natural = osm_tag(basemap_ways, "natural"),
+  name = osm_tag(basemap_ways, "name"),
+  geometry = osm_lines(basemap_ways)
+)
+
+basemap_lines <- basemap_ways %>%
+  filter(!is.na(highway) | !is.na(waterway)) %>%
+  mutate(kind = coalesce(highway, waterway)) %>%
+  filter(
+    kind == "motorway" | name %in% c("Whitemud Creek", "Blackmud Creek")
+  ) %>%
+  select(kind, name) %>%
+  st_filter(basemap_frame) %>%
+  st_simplify(dTolerance = 5)
+
+# Lakes and ponds over a hectare are single ways; the river is a relation of many
+water <- st_union(
+  basemap_ways %>% filter(natural == "water") %>% enclosed(),
+  basemap_elements %>%
+    keep(function(x) x$type == "relation") %>%
+    osm_areas()
+) %>%
+  st_make_valid() %>%
+  st_intersection(basemap_frame) %>%
+  st_collection_extract("POLYGON") %>%
+  st_cast("POLYGON") %>%
+  st_sf(geometry = .) %>%
+  filter(as.numeric(st_area(geometry)) > 1e4) %>%
+  st_simplify(dTolerance = 5)
+
+stopifnot(
+  sum(basemap_lines$name == "Whitemud Creek", na.rm = TRUE) > 0,
+  # the river polygon is there, not just ponds
+  max(as.numeric(st_area(water))) > 2e6
+)
+```
+
+```{r}
+#| label: river
+#| include: false
+# The North Saskatchewan River through the whole city, for the city-wide map. The
+# river in `water` stops partway up the city
+river <- fetch_osm(
+  "osm_edmonton_river",
+  '[out:json][timeout:50][bbox:53.32,-113.80,53.75,-113.20];
+(way["natural"="water"]["water"="river"];relation["natural"="water"]["water"="river"];);
+out geom;'
+) %>%
+  osm_areas() %>%
+  st_intersection(
+    st_bbox(
+      c(xmin = 5000, xmax = 52000, ymin = 5909500, ymax = 5953000),
+      crs = st_crs(map_crs)
+    ) %>%
+      st_as_sfc()
+  ) %>%
+  st_collection_extract("POLYGON") %>%
+  st_cast("MULTIPOLYGON") %>%
+  st_cast("POLYGON") %>%
+  st_sf(geometry = .) %>%
+  # Drops short pieces of the Sturgeon River, northwest of the city
+  filter(as.numeric(st_area(geometry)) > 5e6) %>%
+  st_simplify(dTolerance = 5)
+
+stopifnot(
+  nrow(river) == 1,
+  # it runs from the southwest corner of the city past its northeast corner
+  st_bbox(river)[["ymin"]] < 5915000,
+  st_bbox(river)[["ymax"]] > 5948000
+)
+```
+
+```{r}
+#| label: henday-road
+#| include: false
+# Anthony Henday Drive, for the footprint maps: the edge of the area that permits are
+# sorted by
+henday_road <- henday %>%
+  st_transform(map_crs) %>%
+  st_geometry() %>%
+  st_boundary()
+
+# The ring road is about 78 km around
+stopifnot(between(as.numeric(st_length(henday_road)) / 1000, 74, 82))
+```
+
+```{r}
+#| label: river-valley
+#| include: false
+# The area of the City's North Saskatchewan River Valley Area Redevelopment Plan,
+# which takes in the creek ravines, from its "Plans in Effect" dataset.
+# Only shapes the hypothetical growth land. Existing neighbourhoods keep the
+# City's boundaries
+valley_url <- str_c(
+  "https://data.edmonton.ca/resource/jdmr-bidz.geojson?$where=",
+  URLencode(
+    "plan_in_effect_name='North Saskatchewan River Valley ARP'",
+    reserved = TRUE
+  )
+)
+valley_plan <- cache_fetch(
+  "edmonton_river_valley_plan",
+  valley_url,
+  read_sf(download_temp(valley_url, ".geojson"))
+) %>%
+  st_transform(map_crs) %>%
+  st_make_valid()
+valley <- valley_plan %>%
+  st_simplify(dTolerance = 5) %>%
+  st_make_valid() %>%
+  st_collection_extract("POLYGON") %>%
+  st_union()
+
+stopifnot(
+  nrow(valley_plan) == 1,
+  # simplifying barely changes the area
+  abs(as.numeric(st_area(valley)) / as.numeric(st_area(valley_plan)) - 1) <
+    0.005,
+  # the plan covers the creeks in the south, not just the river
+  basemap_lines %>%
+    filter(name %in% c("Whitemud Creek", "Blackmud Creek")) %>%
+    st_union() %>%
+    st_crop(st_bbox(valley)) %>%
+    st_intersection(valley) %>%
+    st_length() %>%
+    as.numeric() >
+    15000
+)
+```
+
+```{r}
+#| label: growth-map-data
+#| include: false
+# Everything to the end of 2026 is already permitted, so the scenarios only differ in
+# the projected years
+forward <- housing %>% filter(projected)
+projected_ha <- sum(forward$extra) / density
+# If a rollback left the homes the permit test allows, not the earlier pace
+projected_ha_allowed <- sum(forward$small - rules_allowed_now) / density
+projected_range_ha <- rev(sum(forward$extra) / density_quartiles)
+# The same total if the City's outlook, which adds more people per home, held to the end
+projected_ha_outlook <- forward %>%
+  mutate(
+    more = if_else(
+      year > outlook_end,
+      people_per_home / people_per_home_outlook,
+      1
+    ),
+    extra = small * more - baseline_homes
+  ) %>%
+  summarize(ha = sum(extra) / density) %>%
+  pull(ha)
+
+boundaries <- read_sf(
+  "../../../data/City_of_Edmonton_-_Neighbourhoods_20260417.geojson"
+) %>%
+  st_transform(map_crs)
+
+# The small buffer in and out closes slivers between neighbourhood polygons
+city <- st_union(st_geometry(boundaries)) %>% st_buffer(60) %>% st_buffer(-60)
+city_ha <- as.numeric(st_area(city)) / 1e4
+
+annexed <- boundaries %>%
+  filter(str_detect(name, "^EDMONTON SOUTH")) %>%
+  st_union()
+# Every part of south Edmonton that is still rural and has no neighbourhood plan
+farmland <- boundaries %>%
+  filter(str_detect(name, "^EDMONTON SOUTH|^DECOTEAU|^RIVERVIEW AREA"))
+
+# Land nobody would build on: the river valley, the creek ravines, lakes and the
+# Highway 2 corridor. Growing then shrinking a shape smooths small wiggles
+smooth_buffer <- function(x, distance) {
+  x %>% st_union() %>% st_buffer(distance + 150) %>% st_buffer(-150)
+}
+highway <- basemap_lines %>%
+  filter(kind == "motorway") %>%
+  st_union() %>%
+  st_buffer(60)
+lakes <- water %>%
+  filter(as.numeric(st_area(geometry)) > 20e4) %>%
+  smooth_buffer(50)
+buildable_part <- function(land) {
+  land %>%
+    st_difference(valley) %>%
+    st_difference(highway) %>%
+    st_difference(lakes)
+}
+# Drops islands and other scraps cut off inside the river valley
+buildable_all <- buildable_part(st_union(farmland)) %>%
+  st_cast("MULTIPOLYGON") %>%
+  st_cast("POLYGON") %>%
+  keep(function(x) as.numeric(st_area(x)) > 40e4) %>%
+  st_sfc(crs = map_crs) %>%
+  st_union()
+
+area_ha <- function(x) sum(as.numeric(st_area(x))) / 1e4
+
+# Neighbourhoods sit in rows about a mile deep
+row_edges <- c(5924000, 5919880, 5918244, 5916600, 5914950, 5913330, 5911000)
+land_between <- function(top, bottom, land) {
+  ring <- rbind(
+    c(10000, top),
+    c(55000, top),
+    c(55000, bottom),
+    c(10000, bottom)
+  )
+  st_sfc(st_polygon(list(rbind(ring, ring[1, ]))), crs = map_crs) %>%
+    st_intersection(land) %>%
+    # drops lines where shapes only touch
+    st_buffer(0)
+}
+rows_of <- function(land, edges = row_edges) {
+  map(seq_len(length(edges) - 1), function(i) {
+    land_between(edges[i], edges[i + 1], land)
+  }) %>%
+    keep(function(x) area_ha(x) > 0.5)
+}
+
+# The part of an area east of a north-south line at `at`
+east_of <- function(area, at) {
+  ring <- rbind(
+    c(at, 5900000),
+    c(at, 5960000),
+    c(55000, 5960000),
+    c(55000, 5900000)
+  )
+  st_intersection(
+    area,
+    st_sfc(st_polygon(list(rbind(ring, ring[1, ]))), crs = map_crs)
+  )
+}
+
+# Fill each row from right to left, one period after another, then start the next
+# row. A period that reaches the end of a row either carries on in the next one or,
+# if less than `min_share` of it would fit, starts there and leaves the last bit
+# unbuilt. Whatever is left once every row is full is returned as `overflow`
+fill_land <- function(amounts, rows, min_share = 0.5) {
+  growth <- list()
+  overflow <- list()
+  row <- 1
+  for (i in seq_len(nrow(amounts))) {
+    needed <- amounts$ha[i]
+    while (needed > 0.5) {
+      if (row > length(rows)) {
+        overflow <- append(
+          overflow,
+          list(tibble(period = amounts$period[i], over = needed))
+        )
+        break
+      }
+      land <- rows[[row]]
+      left <- area_ha(land)
+      if (left < needed) {
+        row <- row + 1
+        if (left < amounts$ha[i] * min_share) {
+          next
+        }
+        built <- st_union(land)
+      } else {
+        cut <- uniroot(
+          function(at) area_ha(east_of(land, at)) - needed,
+          c(10000, 55000),
+          tol = 0.5
+        )$root
+        built <- st_union(east_of(land, cut))
+        rows[[row]] <- st_difference(land, built)
+      }
+      needed <- needed - area_ha(built)
+      growth <- append(
+        growth,
+        list(st_sf(period = amounts$period[i], geometry = built))
+      )
+    }
+  }
+  list(
+    land = bind_rows(growth),
+    overflow = bind_rows(
+      tibble(period = character(), over = numeric()),
+      overflow
+    )
+  )
+}
+
+check_growth <- function(growth, amounts) {
+  amounts <- amounts %>% filter(ha > 0.5)
+  drawn <- growth %>%
+    mutate(drawn = as.numeric(st_area(geometry)) / 1e4) %>%
+    st_drop_geometry() %>%
+    group_by(period) %>%
+    summarize(drawn = sum(drawn), .groups = "drop") %>%
+    left_join(amounts, by = join_by(period))
+  stopifnot(
+    # every year is drawn at its true size
+    nrow(drawn) == nrow(amounts),
+    all(abs(drawn$drawn - drawn$ha) < pmax(0.01 * drawn$ha, 1)),
+    # nothing overlaps, and nothing sits in the river valley or outside the city
+    abs(area_ha(st_union(growth)) / sum(amounts$ha) - 1) < 0.01,
+    area_ha(st_intersection(st_union(growth), valley)) < 1,
+    area_ha(st_difference(st_union(growth), city)) < 1
+  )
+}
+```
+
+```{r}
+#| label: approved-room
+#| include: false
+# Room left at the end of 2026 on land that already has an approved plan. First, the
+# neighbourhoods with a structure plan: planned homes, minus homes permitted since 2009,
+# when the permit data starts, and homes built before then.
+# Permits name some neighbourhoods two ways, such as Chappelle and Chappelle Area
+plan_name <- function(x) str_remove(x, ", .*$") %>% str_remove(" AREA$")
+homes_built <- bind_rows(
+  permits %>%
+    st_drop_geometry() %>%
+    filter(units_added >= 1) %>%
+    transmute(plan = plan_name(neighbourhood), homes = units_added),
+  parcels %>%
+    filter(between(year_built, 1901, 2008)) %>%
+    transmute(plan = plan_name(neighbourhood), homes = 1)
+) %>%
+  group_by(plan) %>%
+  summarize(built = sum(homes), .groups = "drop")
+
+# In the order they fill up: the closest to complete first, by the share of planned homes
+# already built
+approved_room <- boundaries %>%
+  st_drop_geometry() %>%
+  select(name) %>%
+  inner_join(
+    plans %>% select(neighbourhood, planned = homes),
+    by = join_by(name == neighbourhood)
+  ) %>%
+  mutate(plan = plan_name(name)) %>%
+  left_join(homes_built, by = join_by(plan)) %>%
+  transmute(
+    name,
+    planned,
+    room = pmax(planned - coalesce(built, 0), 0),
+    share_built = 1 - room / planned
+  ) %>%
+  arrange(desc(share_built), room)
+
+# Then the parts of the approved area structure plans that have no neighbourhood plan
+# yet: Decoteau and Riverview in the south, and Horse Hill in the northeast
+horse_hill_url <- str_c(
+  "https://data.edmonton.ca/resource/jdmr-bidz.geojson?$where=",
+  URLencode("plan_in_effect_name='Horse Hill ASP'", reserved = TRUE)
+)
+horse_hill_plan <- cache_fetch(
+  "edmonton_horse_hill_plan",
+  horse_hill_url,
+  read_sf(download_temp(horse_hill_url, ".geojson"))
+) %>%
+  st_transform(map_crs) %>%
+  st_make_valid()
+horse_hill <- horse_hill_plan %>%
+  st_union() %>%
+  st_intersection(
+    # leaves out Evergreen, already built, and the Energy and Technology Park
+    boundaries %>%
+      filter(str_detect(
+        name,
+        "^RURAL NORTH EAST (HORSE HILL|SOUTH STURGEON)"
+      )) %>%
+      st_union()
+  ) %>%
+  st_difference(valley) %>%
+  st_buffer(0)
+# From the south, next to the rest of the city, to the north
+horse_hill_rows <- rows_of(
+  horse_hill,
+  c(5952500, 5950400, 5948700, 5947000, 5945300, 5943600, 5941500)
+) %>%
+  rev()
+area_plans <- farmland %>%
+  filter(!str_detect(name, "^EDMONTON SOUTH")) %>%
+  st_union()
+area_plan_land <- st_intersection(buildable_all, area_plans) %>% st_buffer(0)
+new_land <- st_intersection(buildable_all, annexed) %>% st_buffer(0)
+new_land_ha <- sum(map_dbl(rows_of(new_land), area_ha))
+area_plan_ha <- area_ha(area_plan_land) + area_ha(horse_hill)
+# The part of the area plans that is in the south, not in Horse Hill
+south_share <- area_ha(area_plan_land) / area_plan_ha
+
+stopifnot(
+  nrow(approved_room) == nrow(approved_plans),
+  between(area_ha(horse_hill) / 100, 14, 18),
+  # the rows cover all of the land
+  abs(sum(map_dbl(horse_hill_rows, area_ha)) / area_ha(horse_hill) - 1) < 0.001,
+  abs(
+    sum(map_dbl(rows_of(area_plan_land), area_ha)) / area_ha(area_plan_land) - 1
+  ) <
+    0.001,
+  abs(sum(map_dbl(rows_of(new_land), area_ha)) / area_ha(new_land) - 1) < 0.001
+)
+```
+
+```{r}
+#| label: growth-scenarios
+#| include: false
+# Fill the approved neighbourhoods with `homes`, one number for each projected year, one
+# neighbourhood after another in the order of `approved_room`. Returns the year each one
+# fills up, and the homes left over each year once there is no room
+fill_approved <- function(homes) {
+  # A neighbourhood is full once it and all the ones before it have their homes
+  needed <- cumsum(approved_room$room)
+  supplied <- cumsum(homes)
+  full <- map_int(needed, function(x) {
+    if (x < 0.5) {
+      max(reform_years)
+    } else {
+      forward$year[which(supplied >= x - 0.01)[1]]
+    }
+  })
+  beyond <- diff(c(0, pmax(supplied - last(needed), 0)))
+  stopifnot(
+    # the years follow the filling order
+    all(diff(full) >= 0, na.rm = TRUE),
+    # every home went somewhere
+    abs(min(sum(homes), last(needed)) + sum(beyond) - sum(homes)) < 0.01
+  )
+  list(
+    neighbourhoods = tibble(name = approved_room$name, full = full),
+    beyond = beyond
+  )
+}
+
+# All outward growth in a scenario: the greenfield homes expected anyway, plus the infill
+# homes it displaces. They fill the approved neighbourhoods, then the area plans, then
+# new land south of 41 Avenue SW, one row at a time from the city's eastern edge. If that
+# runs out too, the maps show it full, and `new_ha` still counts all the land needed
+grow_outward <- function(displaced) {
+  filled <- fill_approved(forward$greenfield + displaced)
+  amounts <- tibble(
+    year = forward$year,
+    period = as.character(year),
+    total_ha = cumsum(filled$beyond) / density,
+    plan_ha = diff(c(0, pmin(total_ha, area_plan_ha))),
+    new_ha = diff(c(0, pmax(total_ha - area_plan_ha, 0)))
+  )
+  in_plans <- amounts %>% transmute(period, ha = plan_ha * south_share)
+  in_horse_hill <- amounts %>%
+    transmute(period, ha = plan_ha * (1 - south_share))
+  # Only what fits inside the city
+  on_new <- amounts %>%
+    transmute(period, ha = diff(c(0, pmin(cumsum(new_ha), new_land_ha))))
+  new_full <- sum(amounts$new_ha) > new_land_ha
+  plans_drawn <- fill_land(in_plans, rows_of(area_plan_land), min_share = 0)
+  new_drawn <- fill_land(
+    on_new,
+    rows_of(new_land),
+    min_share = if (new_full) 0 else 0.2
+  )
+  horse_hill_drawn <- fill_land(in_horse_hill, horse_hill_rows, min_share = 0)
+  stopifnot(
+    nrow(plans_drawn$overflow) == 0,
+    nrow(horse_hill_drawn$overflow) == 0,
+    nrow(new_drawn$overflow) == 0
+  )
+  check_growth(horse_hill_drawn$land, in_horse_hill)
+  check_growth(plans_drawn$land, in_plans)
+  if (sum(on_new$ha) > 0) {
+    check_growth(new_drawn$land, on_new)
+  }
+  list(
+    neighbourhoods = filled$neighbourhoods,
+    land = bind_rows(plans_drawn$land, new_drawn$land),
+    horse_hill = horse_hill_drawn$land,
+    plan_ha = sum(amounts$plan_ha),
+    new_ha = sum(amounts$new_ha),
+    # The years the neighbourhoods and then the area plans run out of room
+    neighbourhoods_full = amounts$year[which(filled$beyond > 1e-6)[1]],
+    plans_full = amounts$year[which(amounts$new_ha > 0)[1]],
+    # The year new land inside the city runs out too, if it does
+    new_full = amounts$year[which(cumsum(amounts$new_ha) > new_land_ha)[1]]
+  )
+}
+grown_today <- grow_outward(0)
+grown_rollback <- grow_outward(forward$extra)
+grown_none <- grow_outward(forward$infill)
+
+stopifnot(
+  all(forward$year == projection_years),
+  # "with today's rules, the approved land lasts past 2050"
+  is.na(grown_today$plans_full),
+  grown_today$new_ha == 0,
+  # "every approved neighbourhood is full by 2050", so the maps need no other colour
+  !anyNA(grown_today$neighbourhoods$full),
+  # the more infill is displaced, the sooner land runs out
+  grown_today$neighbourhoods_full > grown_rollback$neighbourhoods_full,
+  grown_rollback$neighbourhoods_full > grown_none$neighbourhoods_full,
+  grown_rollback$plans_full > grown_none$plans_full,
+  grown_rollback$new_ha < grown_none$new_ha,
+  # "more than all the buildable land", but only with no infill at all
+  is.na(grown_rollback$new_full),
+  !is.na(grown_none$new_full)
+)
+```
+
+```{r}
+#| label: visual-map
+#| include: false
+# One colour per year, the same on every map
+year_colours <- viridis::magma(
+  length(projection_years),
+  begin = 0.2,
+  end = 0.92
+) %>%
+  set_names(projection_years)
+full_colour <- "#b5abbd"
+fill_colours <- c(year_colours, done = full_colour)
+# Text colour that reads on each fill
+year_ink <- function(key) {
+  if_else(
+    key %in% head(names(year_colours), 0.6 * length(year_colours)),
+    "white",
+    "#2b1b3d"
+  )
+}
+
+# Downtown to the southern city limit
+frame <- c(xmin = 17500, xmax = 44500, ymin = 5911300, ymax = 5936300)
+
+green_space <- boundaries %>%
+  filter(str_detect(name, valley_pattern))
+# New neighbourhoods Council has already approved and that are still building out or
+# haven't started
+approved <- boundaries %>%
+  inner_join(approved_plans, by = join_by(name == neighbourhood))
+stopifnot(
+  nrow(approved) == nrow(approved_plans),
+  setequal(nsp_stats$neighbourhood, approved_plans$neighbourhood)
+)
+
+# The centre of the biggest circle that fits in each shape, for placing labels
+roomiest_point <- function(shapes) {
+  shapes %>%
+    map(function(x) {
+      circle <- st_inscribed_circle(st_sfc(x, crs = map_crs), dTolerance = 5)
+      st_centroid(circle[!st_is_empty(circle)])[[1]]
+    }) %>%
+    st_sfc(crs = map_crs)
+}
+
+# Labels go in the roomiest part of each neighbourhood on the map
+short_name <- function(name) {
+  name %>%
+    str_replace("^HERITAGE VALLEY AREA$", "HERITAGE VALLEY 14") %>%
+    str_remove(" AREA$") %>%
+    str_to_title() %>%
+    str_replace_all(c("'S" = "'s", " At " = " at ", "Mccona" = "McCona")) %>%
+    str_wrap(12) %>%
+    str_replace("Valley 14", "Valley\n14")
+}
+approved_labels <- approved %>%
+  st_intersection(st_as_sfc(st_bbox(frame, crs = st_crs(map_crs)))) %>%
+  mutate(
+    label = short_name(name),
+    # smaller, to fit inside narrow neighbourhoods
+    size = if_else(name %in% c("GRANVILLE", "HERITAGE VALLEY AREA"), 1.8, 2.1)
+  )
+st_geometry(approved_labels) <- roomiest_point(st_geometry(approved_labels))
+# Small moves, in metres, for labels that would touch a boundary or each other
+label_moves <- tribble(
+  ~name                         , ~dx  , ~dy ,
+  "CHARLESWORTH"                , 1000 ,   0 ,
+  "WINDERMERE"                  ,  -50 , 900 ,
+  "GLENRIDDING HEIGHTS"         ,  100 ,   0 ,
+  "GLENRIDDING RAVINE"          ,  300 , 100 ,
+  "CALLAGHAN"                   ,  260 ,   0 ,
+  "HERITAGE VALLEY AREA"        ,    0 , 550 ,
+  "HERITAGE VALLEY TOWN CENTRE" ,  -60 ,   0
+)
+approved_labels <- approved_labels %>%
+  mutate(
+    x = st_coordinates(geometry)[, 1],
+    y = st_coordinates(geometry)[, 2]
+  ) %>%
+  st_drop_geometry() %>%
+  left_join(label_moves, by = join_by(name)) %>%
+  mutate(x = x + coalesce(dx, 0), y = y + coalesce(dy, 0))
+# The background colour of the theme, to hide the basemap behind the keys
+paper <- theme_map("light")$plot.background$fill
+map_key <- tribble(
+  ~x    , ~y      , ~fill       , ~line     , ~label                                             ,
+  34600 , 5914200 , paper       , "#17332f" , "Approved land, with the\nyear each area fills up" ,
+  34600 , 5912500 , "#f6f0dc"   , NA        , "Undeveloped in 2050"                              ,
+  39900 , 5914200 , full_colour , NA        , "Full by 2026"
+)
+# Around the approved neighbourhoods and the area plans
+approved_outline <- bind_rows(
+  approved %>% select(name),
+  farmland %>% filter(!str_detect(name, "^EDMONTON SOUTH")) %>% select(name)
+) %>%
+  st_union() %>%
+  st_buffer(60) %>%
+  st_buffer(-60)
+
+place_labels <- boundaries %>%
+  filter(name %in% c("DOWNTOWN", "SUMMERSIDE", "MILL WOODS TOWN CENTRE")) %>%
+  mutate(label = str_remove(str_to_title(name), " Town Centre")) %>%
+  st_point_on_surface()
+
+# The features the neighbourhoods are clipped to
+feature_labels <- tribble(
+  ~x    , ~y      , ~label                      , ~colour   ,
+  27900 , 5924100 , "Whitemud Creek"            , "#4f7a3a" ,
+  31650 , 5912300 , "Highway 2"                 , "#6b5b7b" ,
+  20500 , 5917800 , "North Saskatchewan\nRiver" , "#3f7f99" ,
+  34350 , 5917850 , "41 Ave SW"                 , "#6b5b7b"
+)
+
+# Major roads and water. The tiles cover the plot's own data, so start each map with
+# map_canvas()
+map_canvas <- function(window) {
+  ggplot(st_sf(geometry = st_as_sfc(st_bbox(window, crs = st_crs(map_crs)))))
+}
+basemap <- layers_map_base("major", mode = "light")
+neighbourhood_layer <- geom_sf(
+  data = boundaries,
+  fill = "#ebe6ee",
+  colour = "white",
+  linewidth = 0.25
+)
+
+map_below <- list(
+  geom_sf(data = farmland, fill = "#f6f0dc", colour = NA),
+  geom_sf(data = green_space, fill = "#cfe0c3", colour = NA),
+  geom_sf(
+    data = st_intersection(valley, st_union(farmland)),
+    fill = "#cfe0c3",
+    colour = NA
+  ),
+  basemap,
+  geom_sf(data = henday_road, colour = "#8f8199", linewidth = 0.7)
+)
+map_above <- list(
+  geom_sf(data = city, fill = NA, colour = "#8a7d99", linewidth = 0.45),
+  geom_sf(
+    data = approved_outline,
+    fill = NA,
+    colour = "#17332f",
+    linewidth = 0.8
+  ),
+  geom_sf_label(
+    data = place_labels,
+    aes(label = label),
+    size = 3.8,
+    colour = "#333333",
+    fill = alpha("white", 0.8),
+    linewidth = 0
+  ),
+  geom_text(
+    data = feature_labels,
+    aes(x = x, y = y, label = label),
+    colour = feature_labels$colour,
+    fontface = "italic",
+    lineheight = 0.9,
+    size = 3.4
+  ),
+  # Key, in the empty corner outside the city
+  geom_tile(
+    data = map_key,
+    aes(x = x, y = y),
+    width = 800,
+    height = 800,
+    fill = map_key$fill,
+    colour = map_key$line,
+    linewidth = 0.8
+  ),
+  geom_label(
+    data = map_key,
+    aes(x = x + 500, y = y, label = label),
+    hjust = 0,
+    size = 3.6,
+    lineheight = 0.9,
+    colour = "#333333",
+    fill = paper,
+    linewidth = 0
+  )
+)
+# Goes last, as every geom_sf() resets the area shown
+map_frame <- function(window) {
+  list(
+    coord_sf(
+      crs = map_crs,
+      xlim = window[c("xmin", "xmax")],
+      ylim = window[c("ymin", "ymax")],
+      datum = NA,
+      expand = FALSE
+    ),
+    labs(x = NULL, y = NULL),
+    theme_map("light")
+  )
+}
+
+# Where a year fits best inside a shape, and whether to turn it on its side. Tries
+# a grid of points and keeps the one with the most of the text's box (in metres)
+# on the shape, preferring level text and then the middle of the shape
+place_year <- function(shape, box = c(900, 330), step = 75) {
+  crs <- st_crs(shape)
+  points <- st_make_grid(shape, cellsize = step, what = "centers")
+  points <- points[lengths(st_intersects(points, shape)) > 0]
+  xy <- st_coordinates(points)
+  centre <- st_coordinates(st_centroid(shape))
+  expand_grid(point = seq_along(points), angle = c(0, 90)) %>%
+    mutate(
+      x = xy[point, 1],
+      y = xy[point, 2],
+      half_x = if_else(angle == 0, box[1], box[2]) / 2,
+      half_y = if_else(angle == 0, box[2], box[1]) / 2,
+      geometry = pmap(list(x, y, half_x, half_y), function(x, y, dx, dy) {
+        st_polygon(list(cbind(
+          x + dx * c(-1, 1, 1, -1, -1),
+          y + dy * c(-1, -1, 1, 1, -1)
+        )))
+      }) %>%
+        st_sfc(crs = crs),
+      id = row_number()
+    ) %>%
+    st_sf() %>%
+    st_intersection(st_geometry(shape)) %>%
+    mutate(
+      inside = as.numeric(st_area(geometry)) / prod(box),
+      off_centre = sqrt((x - centre[1])^2 + (y - centre[2])^2)
+    ) %>%
+    st_drop_geometry() %>%
+    arrange(desc(round(inside - 0.05 * (angle == 90), 2)), off_centre) %>%
+    slice_head(n = 1) %>%
+    select(x, y, angle)
+}
+
+# Horse Hill is past the top of the map, so it goes in an inset at the same scale, over
+# built-up neighbourhoods in the east. The inset is its own plot of `inset_window`,
+# placed on the map with its bottom left corner at `inset_corner`
+inset_window <- c(xmin = 40250, xmax = 47350, ymin = 5942000, ymax = 5952200)
+inset_corner <- c(35000, 5925450)
+inset_title_height <- 650
+# The map part of the inset, in the main map's coordinates. The title goes above it
+inset_box <- c(
+  xmin = inset_corner[1],
+  xmax = inset_corner[1] + diff(inset_window[c("xmin", "xmax")])[[1]],
+  ymin = inset_corner[2],
+  ymax = inset_corner[2] + diff(inset_window[c("ymin", "ymax")])[[1]]
+)
+inset_labels <- approved %>%
+  st_intersection(st_as_sfc(st_bbox(inset_window, crs = st_crs(map_crs)))) %>%
+  # not the edges of neighbourhoods that are mostly outside the inset
+  filter(as.numeric(st_area(geometry)) > 60e4) %>%
+  mutate(
+    label = short_name(name),
+    size = if_else(name == "QUARRY RIDGE", 1.6, 2.1)
+  )
+st_geometry(inset_labels) <- roomiest_point(st_geometry(inset_labels))
+inset_labels <- inset_labels %>%
+  mutate(
+    x = st_coordinates(geometry)[, 1],
+    y = st_coordinates(geometry)[, 2]
+  ) %>%
+  st_drop_geometry()
+horse_hill_outline <- c(st_geometry(horse_hill_plan), st_geometry(approved)) %>%
+  st_union() %>%
+  # closes the narrow ravines that the plan leaves out
+  st_buffer(150) %>%
+  st_buffer(-150) %>%
+  st_cast("MULTIPOLYGON") %>%
+  st_cast("POLYGON") %>%
+  map(function(x) st_polygon(x[1])) %>%
+  st_sfc(crs = map_crs) %>%
+  st_sf(geometry = .)
+
+# Put a finished inset, with its title, on the main map
+add_inset <- function(inset) {
+  box <- function(...) {
+    annotate(
+      "rect",
+      xmin = inset_box[["xmin"]],
+      xmax = inset_box[["xmax"]],
+      ymin = inset_box[["ymin"]],
+      ymax = inset_box[["ymax"]] + inset_title_height,
+      ...
+    )
+  }
+  list(
+    box(fill = paper),
+    annotation_custom(
+      ggplotGrob(inset + theme(plot.margin = margin(0, 0, 0, 0))),
+      xmin = inset_box[["xmin"]],
+      xmax = inset_box[["xmax"]],
+      ymin = inset_box[["ymin"]],
+      ymax = inset_box[["ymax"]]
+    ),
+    box(fill = NA, colour = "#5b3a5e", linewidth = 0.6),
+    annotate(
+      "text",
+      x = inset_box[["xmin"]] + 200,
+      y = inset_box[["ymax"]] + inset_title_height / 2,
+      label = "Horse Hill, northeast (same scale)",
+      hjust = 0,
+      size = 3.8,
+      colour = "#333333"
+    )
+  )
+}
+
+# Every year's land and every approved neighbourhood in the colour of the year it is built
+# on or fills up, with the year printed on it instead of a legend
+plot_by_year <- function(grown) {
+  neighbourhoods <- grown$neighbourhoods %>%
+    mutate(
+      key = case_when(
+        full <= max(reform_years) ~ "done",
+        .default = as.character(full)
+      )
+    )
+  # Label the largest piece of each year, as creeks split some years in two
+  place_years <- function(land) {
+    pieces <- land %>%
+      st_cast("MULTIPOLYGON") %>%
+      st_cast("POLYGON") %>%
+      mutate(size = as.numeric(st_area(geometry))) %>%
+      slice_max(size, n = 1, by = period) %>%
+      # too small to print a year on
+      filter(size > 25e4)
+    pieces %>%
+      st_drop_geometry() %>%
+      bind_cols(
+        map(seq_len(nrow(pieces)), function(i) {
+          place_year(st_geometry(pieces)[i])
+        }) %>%
+          bind_rows()
+      )
+  }
+  # Print names and years on a map, along with the fill colours
+  label_layers <- function(names, land) {
+    names <- names %>%
+      left_join(neighbourhoods, by = join_by(name)) %>%
+      mutate(
+        label = if_else(
+          key %in% names(year_colours),
+          str_c(label, "\n", key),
+          label
+        )
+      )
+    years <- place_years(land)
+    list(
+      geom_text(
+        data = names,
+        aes(x = x, y = y, label = label),
+        colour = year_ink(names$key),
+        fontface = "bold",
+        size = names$size,
+        lineheight = 0.85
+      ),
+      geom_text(
+        data = years,
+        aes(x = x, y = y, label = period),
+        colour = year_ink(years$period),
+        angle = years$angle,
+        fontface = "bold",
+        size = 3
+      ),
+      scale_fill_manual(values = fill_colours, guide = "none")
+    )
+  }
+  approved_filled <- approved %>%
+    left_join(neighbourhoods, by = join_by(name))
+  filled_layer <- function(data, linewidth) {
+    geom_sf(
+      data = data,
+      aes(fill = key),
+      colour = "white",
+      linewidth = linewidth
+    )
+  }
+  inset <- map_canvas(inset_window) +
+    neighbourhood_layer +
+    geom_sf(data = horse_hill, fill = "#f6f0dc", colour = NA) +
+    filled_layer(approved_filled, 0.4) +
+    filled_layer(grown$horse_hill %>% rename(key = period), 0.5) +
+    geom_sf(data = valley, fill = "#cfe0c3", colour = NA) +
+    basemap +
+    geom_sf(
+      data = horse_hill_outline,
+      fill = NA,
+      colour = "#17332f",
+      linewidth = 0.8
+    ) +
+    label_layers(inset_labels, grown$horse_hill) +
+    map_frame(inset_window)
+
+  map_canvas(frame) +
+    geom_sf(data = city, fill = "#ebe6ee", colour = NA) +
+    neighbourhood_layer +
+    filled_layer(approved_filled, 0.4) +
+    map_below +
+    filled_layer(grown$land %>% rename(key = period), 0.5) +
+    map_above +
+    label_layers(approved_labels, grown$land) +
+    add_inset(inset) +
+    map_frame(frame)
+}
+
+# Add the headline type to a finished map
+add_headline <- function(plot, title, subtitle, source) {
+  plot +
+    labs(title = title, subtitle = subtitle, caption = source) +
+    theme(
+      plot.title.position = "plot",
+      plot.caption.position = "plot",
+      plot.title = element_text(
+        size = 28,
+        face = "bold",
+        margin = margin(l = 5, b = 8)
+      ),
+      plot.subtitle = element_text(size = 15, margin = margin(l = 5, b = 17)),
+      plot.caption = element_text(
+        size = 10,
+        hjust = 0,
+        margin = margin(l = 5, t = 22)
+      ),
+      plot.margin = margin(18, 25, 10, 25)
+    )
+}
+
+# The other northern neighbourhoods are past the top of the maps
+off_map <- approved %>%
+  filter(!name %in% c(approved_labels$name, inset_labels$name)) %>%
+  pull(name)
+big_lake <- c(
+  "HAWKS RIDGE",
+  "KINGLET GARDENS",
+  "PINTAIL LANDING",
+  "STARLING",
+  "TRUMPETER AREA"
+)
+north_edge <- c(
+  "GOODRIDGE CORNERS",
+  "KLARVATTEN",
+  "CRYSTALLINA NERA EAST",
+  "CY BECKER",
+  "MCCONACHIE"
+)
+# the note names every neighbourhood that isn't shown
+stopifnot(setequal(off_map, c(big_lake, north_edge)))
+map_note <- "Not shown, but counted: Big Lake's five neighbourhoods, Goodridge Corners, Klarvatten, Crystallina Nera East, Cy Becker and McConachie."
+map_source <- "Jacob Dawang. City of Edmonton Open Data and neighbourhood structure plans. Map: OpenStreetMap contributors"
+growth_source <- str_c(map_note, "\n", map_source, ", Nextzen")
+```
+
+```{r}
+#| label: avoided-growth
+#| include: false
+base_year <- max(reform_years) # the scenarios split after this year
+end_year <- max(projection_years)
+
+# Share of projected outward growth that infill avoids
+avoided_share <- function(homes, avoided) {
+  homes <- homes %>% filter(projected)
+  avoided_homes <- homes %>% pull({{ avoided }}) %>% sum()
+  avoided_homes / (avoided_homes + sum(homes$greenfield))
+}
+small_share <- avoided_share(housing, extra)
+```
+
+```{r}
+#| label: size-examples
+#| include: false
+# Existing neighbourhoods that together cover about as much land as the incremental infill
+# homes would need as new suburbs. Only for scale: it is not where the infill went.
+# x, y and hjust place the label on the map
+size_examples <- tribble(
+  ~id , ~names                                              , ~x    , ~y      , ~hjust ,
+    1 , c("Crestwood", "Parkview", "Glenora")               , 27700 , 5933000 ,      1 ,
+    2 , c("Garneau", "Strathcona", "McKernan", "Belgravia") , 35000 , 5931700 ,      0 ,
+    3 , c("Alberta Avenue", "Eastwood", "McCauley")         , 32000 , 5938000 ,      1 ,
+    4 , c("Terwillegar Towne", "Haddow", "Leger")           , 29200 , 5924100 ,      0
+) %>%
+  mutate(
+    text = map_chr(names, function(x) str_flatten_comma(x, last = " and ")),
+    label = map_chr(names, function(x) {
+      str_c(
+        str_flatten_comma(head(x, 2)),
+        ",\n",
+        str_flatten(tail(x, -2), " and ")
+      ) %>%
+        str_replace(",\n(?!.* and )", "\nand ")
+    })
+  )
+size_areas <- size_examples %>%
+  select(id, names) %>%
+  unnest(names) %>%
+  mutate(name = str_to_upper(names)) %>%
+  inner_join(boundaries %>% select(name), by = join_by(name)) %>%
+  st_as_sf()
+
+# The same for the land needed by the last projected year, which takes whole parts
+# of the city: the City's planning districts, without their river valley, ring road
+# and industrial areas, or the neighbourhoods in `without`, but with those in `also`
+big_examples <- tribble(
+  ~id                                                                                                                                , ~districts                         , ~without , ~also , ~text , ~label , ~x , ~y , ~hjust ,
+                                                                                                                                   1 , c("Central", "North Central")      ,
+  c("BELLEVUE", "MONTROSE", "HIGHLANDS", "NEWTON", "BERGMAN", "BEACON HEIGHTS", "BEVERLY HEIGHTS", "RUNDLE HEIGHTS", "ABBOTTSFIELD") ,
+  character()                                                                                                                        ,
+  "central Edmonton north of the river and west of Wayne Gretzky Drive, including downtown"                                          ,
+  "Central Edmonton,\nincluding downtown"                                                                                            ,                              28300 ,  5938300 , 1     ,
+                                                                                                                                   2 , "Scona"                            ,
+  character()                                                                                                                        ,
+  c("CLOVERDALE", "STRATHEARN", "HOLYROOD", "FOREST HEIGHTS", "BONNIE DOON", "IDYLWYLDE", "KING EDWARD PARK", "AVONMORE")            ,
+  "the university, Whyte Avenue and Bonnie Doon: everything south of the river, north of Whitemud Drive and west of 75 Street"       ,
+  "University, Whyte Ave\nand Bonnie Doon"                                                                                           ,                              37600 ,  5932800 , 0     ,
+                                                                                                                                   3 , "Mill Woods and Meadows"           ,
+  c("LAUREL", "TAMARACK", "MAPLE", "ASTER")                                                                                          ,
+  character()                                                                                                                        ,
+  "Mill Woods and the Meadows, except Laurel, Tamarack, Maple and Aster"                                                             ,
+  "Mill Woods and most\nof the Meadows"                                                                                              ,                              40150 ,  5930150 , 0.5   ,
+                                                                                                                                   4 , c("Jasper Place", "West Edmonton") ,
+  c("BRITANNIA YOUNGSTOWN", "MAYFIELD", "HIGH PARK", "MCQUEEN", "GROVENOR", "CANORA", "PLACE LARUE")                                 ,
+  character()                                                                                                                        ,
+  "west Edmonton south of Stony Plain Road, inside the Henday"                                                                       ,
+  "West Edmonton, south\nof Stony Plain Road"                                                                                        ,                              22700 ,  5931000 , 1
+)
+stopifnot(
+  all(unlist(c(big_examples$without, big_examples$also)) %in% boundaries$name)
+)
+big_areas <- big_examples %>%
+  select(id, districts) %>%
+  unnest(districts) %>%
+  inner_join(
+    boundaries %>% select(name, district),
+    by = join_by(districts == district)
+  ) %>%
+  filter(
+    !str_detect(
+      name,
+      str_c(
+        valley_pattern,
+        "|ANTHONY HENDAY|INDUSTRIAL|YELLOWHEAD CORRIDOR|RESEARCH AND DEVELOPMENT"
+      )
+    ),
+    # Not residential, or still mostly empty
+    !name %in% unlist(big_examples$without),
+    !name %in%
+      c(
+        "SOUTH EDMONTON COMMON",
+        "KINOKAMAU PLAINS AREA",
+        "EDMONTON NORTHLANDS",
+        "BLATCHFORD AREA",
+        "GOODRIDGE CORNERS"
+      )
+  ) %>%
+  bind_rows(
+    big_examples %>%
+      select(id, also) %>%
+      unnest(also) %>%
+      inner_join(
+        boundaries %>% select(name, district),
+        by = join_by(also == name)
+      ) %>%
+      rename(name = also)
+  ) %>%
+  st_as_sf()
+
+add_group_area <- function(examples, areas) {
+  examples %>%
+    left_join(
+      areas %>%
+        mutate(ha = as.numeric(st_area(geometry)) / 1e4) %>%
+        st_drop_geometry() %>%
+        group_by(id) %>%
+        summarize(ha = sum(ha), .groups = "drop"),
+      by = join_by(id)
+    )
+}
+size_examples <- add_group_area(size_examples, size_areas)
+big_examples <- add_group_area(big_examples, big_areas)
+stopifnot(
+  nrow(size_areas) == 13,
+  anyDuplicated(big_areas$name) == 0,
+  # "about the size of" each group
+  all(abs(size_examples$ha / land_ha - 1) < 0.05),
+  all(abs(big_examples$ha / projected_ha - 1) < 0.05)
+)
+
+# The basemap ends at 5938500, so leave out the ponds it cuts off. The frame stops
+# short of where it cuts off the river
+size_water <- water %>%
+  st_filter(city) %>%
+  filter(
+    map_dbl(geometry, function(x) st_bbox(x)[["ymax"]]) < 5938490 |
+      as.numeric(st_area(geometry)) > 2e6
+  )
+
+# A square of `ha` hectares outside the city, at the same scale as the highlighted
+# groups of neighbourhoods. `square` is the centre of the square. Areas are labelled
+# in km², the square's to the nearest `accuracy`. `henday_label` is where to name the
+# ring road
+plot_size_map <- function(
+  examples,
+  areas,
+  ha,
+  accuracy,
+  frame,
+  square,
+  square_label,
+  henday_label,
+  title,
+  subtitle,
+  river
+) {
+  side <- sqrt(ha * 1e4)
+  sprawl_colour <- viridis::magma(1, begin = 0.55)
+  # One colour per group, none close to the pink of the square
+  example_colours <- c("#1f4e9c", "#7a2182", "#b85c00", "#00766c")
+  stopifnot(nrow(examples) <= length(example_colours))
+  example_colours <- example_colours[seq_len(nrow(examples))]
+  ggplot() +
+    neighbourhood_layer +
+    geom_sf(data = valley, fill = "#cfe0c3", colour = NA) +
+    geom_sf(
+      data = areas,
+      fill = example_colours[match(areas$id, examples$id)],
+      colour = "white",
+      linewidth = 0.4
+    ) +
+    # On top, because some neighbourhood boundaries run into the river
+    river +
+    geom_sf(data = henday_road, colour = "#8f8199", linewidth = 0.9) +
+    geom_sf(data = city, fill = NA, colour = "#8a7d99", linewidth = 0.45) +
+    annotate(
+      "tile",
+      x = square[1],
+      y = square[2],
+      width = side,
+      height = side,
+      fill = sprawl_colour
+    ) +
+    annotate(
+      "text",
+      x = square[1],
+      y = square[2] - side / 2 - diff(frame[c("ymin", "ymax")]) * 0.016,
+      label = str_glue("{square_label}\n{km2(ha, accuracy)} km²"),
+      vjust = 1,
+      size = 5.5,
+      fontface = "bold",
+      lineheight = 0.95,
+      colour = sprawl_colour
+    ) +
+    annotate(
+      "label",
+      x = henday_label[1],
+      y = henday_label[2],
+      label = "Anthony Henday Drive",
+      size = 4,
+      fontface = "italic",
+      colour = "#6b5b7b",
+      fill = alpha("#ebe6ee", 0.88),
+      linewidth = 0
+    ) +
+    geom_label(
+      data = examples,
+      aes(
+        x = x,
+        y = y,
+        label = str_glue("{label}\n{km2(ha, accuracy / 10)} km²"),
+        hjust = hjust
+      ),
+      size = 4.6,
+      lineheight = 0.95,
+      colour = example_colours,
+      fill = alpha("white", 0.88),
+      linewidth = 0
+    ) +
+    map_frame(frame) +
+    labs(title = title, subtitle = subtitle, caption = map_source) +
+    theme(
+      plot.title.position = "plot",
+      plot.caption.position = "plot",
+      plot.title = element_text(
+        size = 25,
+        face = "bold",
+        hjust = 0,
+        margin = margin(b = 8)
+      ),
+      plot.subtitle = element_text(
+        size = 15,
+        hjust = 0,
+        margin = margin(b = 12)
+      ),
+      plot.caption = element_text(
+        size = 10,
+        hjust = 0,
+        margin = margin(t = 12)
+      ),
+      plot.margin = margin(18, 25, 10, 25)
+    )
+}
+```
+
+```{r}
+#| label: chart-data
+#| include: false
+# Homes in small-scale infill each year, split at the earlier pace
+part_levels <- c("Incremental homes", "Between the two reforms", "Earlier pace")
+home_parts <- homes_by_group %>%
+  filter(year >= min(baseline_years)) %>%
+  mutate(
+    earlier = case_when(
+      year %in% baseline_years ~ small,
+      year %in% reform_years ~ baseline_homes,
+      .default = 0
+    ),
+    extra = if_else(year %in% reform_years, small - baseline_homes, 0),
+    between = small - earlier - extra
+  ) %>%
+  select(year, extra, between, earlier) %>%
+  pivot_longer(-year, names_to = "part", values_to = "homes") %>%
+  mutate(
+    part = factor(
+      part,
+      levels = c("extra", "between", "earlier"),
+      labels = part_levels
+    )
+  )
+```
+
+To end the year, let's change it up with a short post on a hypothetical scenario that may not be so hypothetical very soon: how much greenfield land would we have needed to develop if the Zoning Bylaw Renewal had never happened and we directed all the incremental homes built to sprawl?
+And given the provincial rollback, how much land will we pave over if this remains the policy for years to come?
+This feels like one of those Google-style estimation interview questions, but I think we can get a pretty good answer with the data we have.
+So let's dive in.
+
+tl;dr: In three years, Edmonton's infill reforms added about 7,200 more homes than the old pace would have. Built as new suburbs instead, they would have covered 4.3 square kilometres of land. If infill returns to its old pace, by 2050 we would need another 31 square kilometres: an area the size of west Edmonton south of Stony Plain Road, inside the Henday.
+
+![A new suburban street with single-detached homes in Edmonton](sdh-suburb.jpg){#fig-suburb-pic}
+
+## Key numbers
+
+-   **`r km2(projected_ha, 1)` square kilometres by `r end_year`**: the extra suburban land Edmonton would need from `r min(projection_years)` if small-scale infill fell back to its `r min(baseline_years)`–`r max(baseline_years)` pace.
+-   **`r scales::percent(small_share, 1)` less outward growth**: what keeping today's small-scale infill rules would avoid over the same period.
+-   **`r scales::comma(total_extra, 100)` incremental homes so far**: small-scale infill homes permitted from `r min(reform_years)` to `r max(reform_years)` beyond the `r min(baseline_years)`–`r max(baseline_years)` pace, before Edmonton ended parking minimums and rewrote its zoning.
+-   **`r km2(land_ha)` square kilometres saved so far**: the land those homes would have taken as new suburbs, or about `r scales::number(n_typical, 0.1)` typical new neighbourhoods.
+-   **`r scales::dollar(shortfall, scale = 1e-6, suffix = " million", accuracy = 1)`**: a rough guide, from a 2016 estimate, to what building those homes as suburbs would cost the City over 50 years, net of the taxes they would bring in.
+
+## Methodology {#sec-methodology}
+
+The estimation is pretty simple and follows four steps:
+
+1.  **Count the incremental homes.** These are the backyard homes, plexes and rowhouses permitted on RS-zoned lots inside Anthony Henday Drive, above the `r min(baseline_years)`–`r max(baseline_years)` average.
+2.  **Convert homes to greenfield land.** I divided them by the average density in the City's plans for `r nrow(plans)` developing neighbourhoods.
+3.  **Forecast to `r end_year`.** I estimated how many homes Edmonton will need from City, provincial and regional forecasts, then compared keeping today's rules with rolling them back. Both build the same number of homes; only where they go changes.
+4.  **Allocate the homes.** I allocated the homes Edmonton will need to either infill or suburban expansion, in ratios depending on the scenario.
+5.  **Estimate the cost.** I multiplied the incremental homes by the average 50-year shortfall per home in the City's 2016 study of three new growth areas.
+
+See the [caveats and assumptions](#sec-method) later on.
+
+## Reform added thousands of infill homes {#sec-homes}
+
+Two changes legalized small-scale infill: open option parking (removal of parking minimums) in July 2020, and the [Zoning Bylaw Renewal](../../2026/zbr-two-year-review/) in 2024. The [proposed rollback](../../2026/rs-zone-amendments/) would undo most of both, so I use `r min(baseline_years)` to `r max(baseline_years)`, the last three full years before either one, as the baseline to estimate incremental homes from zoning reform.
+
+@fig-homes shows the estimates by year. From `r min(baseline_years)` to `r max(baseline_years)`, lots zoned RS today, inside Anthony Henday Drive, added an average of `r scales::comma(baseline_homes, 1)` infill homes a year. From `r min(reform_years)` to `r max(reform_years)`, they added `r scales::comma(total_homes)` in total. I count everything above the earlier pace as incremental: `r scales::comma(total_extra, 1)` homes.
+
+```{r}
+#| label: fig-homes
+#| fig-cap: "Number of homes permitted in small-scale infill on lots zoned RS today, inside Anthony Henday Drive."
+#| fig-alt: "Stacked columns by year, 2017 to 2026. The years 2017 to 2020 sit near 500 homes, then 2021 to 2023 rise to almost 900. 2024 to 2026 climb from about 1,700 to 3,700, with most of each later column counted as incremental."
+ggplot(home_parts, aes(x = factor(year), y = homes, fill = part)) +
+  geom_col() +
+  geom_hline(
+    yintercept = baseline_homes,
+    linetype = "dashed",
+    linewidth = 0.4
+  ) +
+  scale_fill_manual(
+    values = set_names(c("#f1605d", "#c9bfd1", "#7a2182"), part_levels)
+  ) +
+  scale_y_continuous(
+    labels = scales::label_comma(),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "Year",
+    y = "Homes permitted",
+    fill = NULL,
+    caption = str_c(
+      CAPTION_COE,
+      "\n",
+      max(reform_years),
+      " to ",
+      format(last_permit, "%B %-d")
+    ),
+    title = "Number of small-scale homes permitted",
+    subtitle = "2017-2026"
+  ) +
+  theme_jd("light") +
+  theme(legend.position = "bottom")
+```
+
+## Three years of infill saved two neighbourhoods' worth of land {#sec-neighbourhoods}
+
+Every new greenfield neighbourhood has a [structure plan](https://www.edmonton.ca/city_government/urban_planning_and_design/plans-in-effect) that says how many homes it will hold and how much land it covers. I read the plans of `r nrow(plans)` developing neighbourhoods. Together they plan `r scales::comma(density * 100, 10)` homes per square kilometre, including roads, parks and shops, or about `r scales::comma(people_density, 10)` people. The median neighbourhood holds `r scales::comma(typical_homes)` homes on `r km2(typical_ha)` square kilometres.
+
+That makes the `r scales::comma(total_extra, 100)` incremental small-scale infill homes from 2024-26 worth about **`r scales::number(n_typical, 0.1)` typical new neighbourhoods**, or **`r km2(land_ha)` square kilometres** of greenfield land.
+That's roughly equivalent to the new neighbourhood of River's Edge, which is planned for `r scales::comma(rivers_edge$homes)` homes on `r km2(rivers_edge$gross_ha)` square kilometres.
+If you aren't familiar with new neighbourhoods, that is about the size of any one of these groups:
+
+`r str_c("-   ", size_examples$text, collapse = "\n")`
+
+@fig-footprint shows them to scale. Had those homes been built as greenfield, we would have paved over about one mature neighbourhood's worth of land every year.
+
+
+```{r}
+#| label: fig-footprint
+#| fig-cap: !expr |
+#|   str_glue("Built as sprawl, Edmonton's incremental infill would cover {km2(land_ha)} km²")
+#| fig-alt: !expr |
+#|   str_glue("Map of Edmonton with a solid square outside the city showing the {km2(land_ha)} square kilometres of new suburbs the incremental infill homes would need. Four groups of existing neighbourhoods of about the same size are highlighted: {str_flatten(size_examples$text, '; ')}.")
+#| fig-width: 12
+#| fig-height: 8.6
+#| dev.args: !expr list(bg = paper)
+plot_size_map(
+  size_examples,
+  size_areas,
+  ha = land_ha,
+  accuracy = 0.1,
+  frame = c(xmin = 11500, xmax = 41100, ymin = 5921200, ymax = 5939300),
+  square = c(16000, 5927300),
+  square_label = "Greenfield land needed\nto replace incremental\nsmall-scale infill",
+  henday_label = c(38700, 5923250),
+  title = str_glue(
+    "In three years, infill reform has saved {km2(land_ha)} km² of land"
+  ),
+  subtitle = "Land needed if the extra small-scale infill homes permitted from 2024 to 2026 had been built as new suburbs.",
+  river = geom_sf(data = size_water, fill = "#9cc9dc", colour = NA)
+)
+```
+
+## What a rollback would mean by 2050 {#sec-growth}
+
+If the province gets its way and infill is dialed back to where it was before, what lies in our future?
+
+The City expects Edmonton to have [1.36 million people in 2030](https://www.edmonton.ca/sites/default/files/public-files/documents/spring-2026-economic-outlook-summary-table.pdf), and growth at the rates in [the province's projections](https://open.alberta.ca/opendata/alberta-population-projections-2026-2051) brings that to about `r scales::number(projected_population(end_year) / 1e6, 0.01)` million in `r end_year`. That takes about `r scales::comma(homes_needed(end_year), 1000)` more homes than the city had in `r base_year`, and the question is where they go.
+
+I compare two scenarios out to 2050, both starting in `r min(projection_years)`:
+
+-   **Edmonton's small-scale infill reform stays.** Homes are split between infill and new suburbs the way `r min(split_years)` and `r max(split_years)` permits were. I leave out `r min(reform_years)`, when the new zoning was still ramping up.
+-   **Small-scale infill reform is rolled back.** I assume backyard homes, plexes and rowhouses on RS lots return to the `r min(baseline_years)`–`r max(baseline_years)` pace of `r scales::comma(baseline_homes, 1)` homes a year, and the rest move to suburban growth. Other infill, such as apartments, stays the same.
+
+At the end of `r base_year`, neighbourhoods with an approved Neighbourhood Structure Plan (NSP) had room for about `r scales::comma(sum(approved_room$room), 1000)` more homes. The land in the Decoteau, Riverview and Horse Hill Area Structure Plans (ASPs) that doesn't have an NSP yet could hold about `r scales::comma(area_plan_ha * density, 1000)`. I allocate homes to the neighbourhoods with an NSP first, starting with the closest to complete, then the rest of the ASP land, and only then the farmland the city annexed south of 41 Avenue SW. 
+
+If small-scale infill continues as currently allowed, the approved greenfield land is enough, with a little room to spare.
+@fig-growth-yearly-today shows that the neighbourhoods with an NSP fill up in `r grown_today$neighbourhoods_full`, and only `r scales::percent(grown_today$plan_ha / area_plan_ha, 1)` of the ASP land without an NSP is needed by `r max(projection_years)`.
+Edmonton wouldn't need any new land south of 41 Ave SW.
+
+::: {.callout-note}
+
+The maps show an illustration of how much land greenfield expansion will use. The years and areas shown are illustrative and should not be taken to be an exact development path.
+
+:::
+
+
+```{r}
+#| label: fig-growth-yearly-today
+#| fig-cap: Projected greenfield growth if today's infill rules stay. The order areas fill up in and the shapes of each year's land are illustrative.
+#| fig-alt: !expr |
+#|   str_glue("Map of south Edmonton. Approved neighbourhoods are coloured by the year they fill up, the last in {grown_today$neighbourhoods_full}. After that, growth takes part of Decoteau, Riverview and Horse Hill, which is in an inset. No land outside the approved plans is used by {max(projection_years)}.")
+#| fig-width: 10
+#| fig-height: 10.4
+#| dev.args: !expr list(bg = paper)
+
+add_headline(
+  plot_by_year(grown_today),
+  title = "Approved greenfield land lasts past 2050",
+  subtitle = str_glue(
+    "With today's small-scale infill pace, 2027-2050."
+  ),
+  source = growth_source
+)
+```
+
+@fig-growth-yearly shows the rollback scenario, with small-scale infill back at its `r min(baseline_years)`–`r max(baseline_years)` pace.
+The lost infill homes accelerate greenfield growth.
+The neighbourhoods with an NSP fill up in `r grown_rollback$neighbourhoods_full`, `r grown_today$neighbourhoods_full - grown_rollback$neighbourhoods_full` years sooner, and the rest of the ASP land in `r grown_rollback$plans_full`.
+By `r max(projection_years)`, Edmonton has gone beyond 41 Ave SW and paved over another `r km2(grown_rollback$new_ha, 1)` square kilometres that have no approved ASP today.
+
+```{r}
+#| label: fig-growth-yearly
+#| fig-cap: "Projected greenfield growth if small-scale infill is rolled back. The order areas fill up in and the shapes of each year's land are illustrative."
+#| fig-alt: !expr |
+#|   str_glue("Map of south Edmonton. Approved neighbourhoods are coloured by the year they fill up, the last in {grown_rollback$neighbourhoods_full}. Decoteau, Riverview and Horse Hill, which is in an inset, are full in {grown_rollback$plans_full}, and growth then takes new land south of 41 Avenue SW.")
+#| fig-width: 10
+#| fig-height: 10.4
+#| dev.args: !expr list(bg = paper)
+
+add_headline(
+  plot_by_year(grown_rollback),
+  title = "Edmonton expands south of 41 Ave SW",
+  subtitle = "With the province's small-scale infill rollback, 2027-2050.",
+  source = growth_source
+)
+```
+
+Just looking at new land south of 41 Ave SW understates the difference. The rollback also uses up about `r km2(grown_rollback$plan_ha - grown_today$plan_ha, 1)` square kilometres of ASP land that would otherwise still be undeveloped in `r end_year`.
+In total, building the incremental infill homes from `r min(projection_years)` to `r max(projection_years)` as suburbs would take `r km2(projected_ha, 1)` square kilometres, or `r scales::percent(projected_ha / city_ha, 0.1)` of the city's area. That's about the size of any one of these parts of the city:
+
+`r str_c("-   ", big_examples$text, collapse = "\n")`
+
+@fig-footprint-projected compares this land with existing parts of the city.
+If infill falls back to its `r min(baseline_years)`–`r max(baseline_years)` pace, we will consume an area equivalent to west Edmonton from Stony Plain Road south to the river, inside the Henday.
+That is an enormous amount of land to pave over to avoid redeveloping a few hundred properties a year, spread across the entire city.
+
+In other words, keeping today's small-scale infill rules avoids **`r scales::percent(small_share, 1)`** of the outward growth Edmonton would otherwise see from `r min(projection_years)` to `r end_year`.
+
+```{r}
+#| label: fig-footprint-projected
+#| fig-cap: !expr |-
+#|   str_glue("Built as greenfield, incremental infill to {max(projection_years)} would cover {km2(projected_ha, 1)} km²")
+#| fig-alt: !expr |
+#|   str_glue("Map of Edmonton with a solid square outside the city showing the {km2(projected_ha, 1)} square kilometres of new suburbs the incremental infill homes from {min(projection_years)} to {max(projection_years)} would need. Four parts of the city of about the same size are highlighted: {str_flatten(big_examples$text, '; ')}.")
+#| fig-width: 12
+#| fig-height: 10
+#| classes: "preview-image"
+#| dev.args: !expr list(bg = paper)
+plot_size_map(
+  big_examples,
+  big_areas,
+  ha = projected_ha,
+  accuracy = 1,
+  frame = c(xmin = 6000, xmax = 45000, ymin = 5919000, ymax = 5948000),
+  square = c(11200, 5932000),
+  square_label = str_glue(
+    "Greenfield land needed\nto replace incremental\nsmall-scale infill, {min(projection_years)}-{max(projection_years)}"
+  ),
+  henday_label = c(33000, 5921400),
+  title = str_glue(
+    "Infill could save a West Edmonton's worth of land by {max(projection_years)}"
+  ),
+  subtitle = str_glue(
+    "Land needed if the incremental small-scale infill homes from 2027 to 2050 were built as new suburbs."
+  ),
+  river = geom_sf(
+    data = river,
+    fill = "#9cc9dc",
+    colour = NA
+  )
+)
+```
+
+Just for fun -- even though this is an unrealistic scenario -- without any infill at all, apartments included, the neighbourhoods with an NSP would be full in `r grown_none$neighbourhoods_full` and the rest of the ASP land in `r grown_none$plans_full`. Growth would then need another `r km2(grown_none$new_ha, 1)` square kilometres of new land, more than the `r km2(new_land_ha, 1)` square kilometres that are buildable in the annexed area. @fig-growth-yearly-all shows that land running out in `r grown_none$new_full`, leaving Edmonton to look beyond its current boundary.
+
+```{r}
+#| label: fig-growth-yearly-all
+#| fig-cap: "Projected greenfield growth if no infill is built at all. The order areas fill up in and the shapes of each year's land are illustrative."
+#| fig-alt: !expr |
+#|   str_glue("Map of south Edmonton. Approved neighbourhoods are coloured by the year they fill up, the last in {grown_none$neighbourhoods_full}. Decoteau, Riverview and Horse Hill, which is in an inset, are full in {grown_none$plans_full}, and growth then takes all of the buildable land south of 41 Avenue SW, which runs out in {grown_none$new_full}.")
+#| fig-width: 10
+#| fig-height: 10.4
+#| dev.args: !expr list(bg = paper)
+add_headline(
+  plot_by_year(grown_none),
+  title = "If no infill is built at all",
+  subtitle = str_glue(
+    "All greenfield growth from 2027. Approved land runs out in {grown_none$plans_full}, and all buildable land in the city in {grown_none$new_full}"
+  ),
+  source = growth_source
+)
+```
+
+## What would it cost the City? {#sec-cost}
+
+New neighbourhoods bring new taxpayers, but also new roads, fire halls, recreation centres, parks, and transit that the City must run and later replace.
+In 2016, [City administration estimated](https://doniveson.ca/wp-content/uploads/2018/09/IIMP2.pdf) that its three Urban Growth Areas (Decoteau, Horse Hill and Riverview) would cost `r scales::dollar(iimp_shortfall, scale = 1e-9, suffix = " billion", accuracy = 0.1)` more than they bring in over 50 years, across `r scales::comma(iimp_homes)` homes.
+
+That is about `r scales::dollar(shortfall_per_home, accuracy = 100)` per home. Applied to the incremental infill homes, it comes to roughly **`r scales::dollar(shortfall, scale = 1e-6, suffix = " million", accuracy = 1)`** in costs that the City might avoid.
+
+::: {.callout-caution}
+This is napkin math: a 2016 estimate for three particular areas, applied as a flat average per home. The development industry disagrees: [BILD Edmonton Metro's case study](https://globalnews.ca/news/11290092/edmonton-urban-growth-case-study) of Heritage Valley and Windermere argues that new communities pay their way. For the revenue side of infill, see [my property tax analysis](../../2026/property-tax-uplift/).
+:::
+
+## Caveats and assumptions {#sec-method}
+
+These would change the size of the estimates:
+
+-   **Incremental homes** are permits, not completed homes. I assume the two reforms explain the whole increase, and that every incremental home would otherwise have been built in a new neighbourhood. If only some would have been, the land shrinks in proportion.
+-   **The baseline** is a fixed number of homes a year, but Edmonton built less housing then. If small-scale infill had kept its `r scales::percent(baseline_share, 1)` share of all new homes instead, `r scales::comma(total_extra_by_share, 100)` homes would be incremental. For an esitmate like this one, that's still pretty close to the main number of `r scales::comma(total_extra, 100)`.
+-   **Land** is gross area at planned densities, so it includes parks, stormwater ponds, roads and shops. Counting only developable area gives `r km2(land_developable_ha)` square kilometres. Using the middle half of neighbourhoods' densities instead of the average gives `r km2(land_range_ha[1])` to `r km2(land_range_ha[2])`. For `r end_year`, the same range is `r km2(projected_range_ha[1], 1)` to `r km2(projected_range_ha[2], 1)` square kilometres.
+-   **Structure plans** are the latest approved versions. The City repealed the plans for Allard and Callaghan in 2024 and Secord in December 2026, so I use their last approved figures.
+
+The 2050 projections also assume:
+
+-   **One new home is needed for every `r scales::number(people_per_home, 0.1)` people added** after `r outlook_end`, the ratio in a [forecast for the Edmonton region](https://media-001-ca.cdn.govstack.com/morinville-007-ca/media/ebbhwbyt/rhna_final-2026.pdf) from 2024 to 2044. It is lower than the average household size because existing households are shrinking too. The City's forecast to `r outlook_end` implies `r scales::number(people_per_home_outlook, 0.1)`. If that held to `r end_year`, the land for incremental infill homes would be `r km2(projected_ha_outlook, 1)` square kilometres instead of `r km2(projected_ha, 1)`.
+-   **A rollback returns infill to its old pace.** In [my test of recent permits](../../2026/rs-zone-amendments/), about `r scales::comma(rules_allowed_now, 10)` homes a year from `r min(reform_years)` to `r max(reform_years)` would still be allowed as designed, more than the old pace of `r scales::comma(baseline_homes, 1)`. At that rate, the land needed would be `r km2(projected_ha_allowed, 1)` square kilometres.
+-   **Approved neighbourhoods get built in full, one after another.** In reality, building is simultaneous across many neighbourhoods, and some would start on new land before they are finished. But, this one doesn't really matter for the purposes of estimating land area as a whole. We're not projecting a specific greenfield expansion path in detail.
+
+## Conclusion
+
+Small-scale infill in the RS zone is now such an important part of Edmonton's housing supply that its disappearance will be noticed.
+There will be increased pressure on greenfield areas to open up more land earlier.
+We will need to find a way to recoup our losses on small-scale infill, lest we pave over an area of farmland equal to the land area of west Edmonton south of Stony Plain Road.
+Happy new year to all my readers, and may 2027 be better than 2026!

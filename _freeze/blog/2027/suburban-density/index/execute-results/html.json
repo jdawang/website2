@@ -1,0 +1,17 @@
+{
+  "hash": "729a93096ac66881133873e04b4ef2da",
+  "result": {
+    "engine": "knitr",
+    "markdown": "---\ntitle: \"New suburbs are denser than most mature neighbourhoods\"\ndate: \"2026-12-30\"\nauthor: \"Jacob Dawang\"\ncategories: [housing, edmonton, density]\ndescription: \"Edmonton's new suburbs are planned to hold more people per square kilometre than most of its mature neighbourhoods do today.\"\nlink-external-newwindow: true\nlink-external-icon: false\nexecute:\n  cache: false\ndraft: true\nimage: \"/blog/2027/suburban-density/index_files/figure-html/fig-density-mature-1.png\"\n---\n\n\n\n\n\n\n\n<!-- TODO (Jacob): opening. -->\n\n## How dense are new suburbs planned to be? {#sec-new}\n\nEvery new greenfield neighbourhood has a [structure plan](https://www.edmonton.ca/city_government/urban_planning_and_design/plans-in-effect) that says how many homes it will hold and how much land it covers. I read the plans of 42 developing neighbourhoods. Together they plan 1,700 homes per square kilometre of gross area, or about 4,040 people, and the median one holds 3,838 homes on 2.0 square kilometres.\n\n\n::: {.cell}\n::: {.cell-output-display}\n![Planned people per square kilometre of gross area in developing neighbourhoods](index_files/figure-html/fig-density-1.png){#fig-density fig-alt='Horizontal bars of planned density for each developing neighbourhood. Heritage Valley Town Centre is far above the rest.' width=672}\n:::\n:::\n\n\n## How do mature neighbourhoods compare? {#sec-mature}\n\nOnly 13 of 108 mature neighbourhoods were that dense in 2021, and the median one had 2,640 people per square kilometre.\n\n\n::: {.cell}\n::: {.cell-output-display}\n![People per square kilometre of gross area in mature neighbourhoods at the 2021 census. The dashed line is the 4,040 planned across developing neighbourhoods.](index_files/figure-html/fig-density-mature-1.png){#fig-density-mature fig-alt='Horizontal bars of people per square kilometre for each mature neighbourhood, split into four panels from the densest quarter to the least dense, with a dashed line marking the density planned for new suburban neighbourhoods.' width=960}\n:::\n:::\n\n\n## Caveats and method {#sec-method}\n\n-   **Planned and actual:** the new neighbourhoods are at their planned density at full build-out, while the mature ones are at their actual density in the 2021 census.\n-   **Land** uses gross area, which includes parks, stormwater ponds, roads, shops and some employment land. For mature neighbourhoods, it is everything inside the neighbourhood boundary.\n-   **Which plans:** new greenfield neighbourhoods with an approved structure plan, including a few where building has barely started. I left out older neighbourhoods that are mostly built. The City repealed the plans for Allard and Callaghan in 2024 and Secord in December 2026, so I use their last approved figures.\n-   **Which mature neighbourhoods:** all of them except the University of Alberta, the University of Alberta Farm and Edmonton Northlands, which have no published population.\n\n<!-- TODO (Jacob): conclusion. -->\n",
+    "supporting": [
+      "index_files"
+    ],
+    "filters": [
+      "rmarkdown/pagebreak.lua"
+    ],
+    "includes": {},
+    "engineDependencies": {},
+    "preserve": {},
+    "postProcess": true
+  }
+}
