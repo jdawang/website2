@@ -1,0 +1,4 @@
+User-agent: ChatGPT-User
+Disallow: /
+
+Sitemap: https://jacobdawang.com/sitemap.xml

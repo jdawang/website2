@@ -14,7 +14,7 @@ execute:
 
 website:
   title: "Jacob Dawang"
-  image: files/profile.png
+  image: files/profile.jpg
   site-url: "https://jacobdawang.com"
   repo-url: "https://github.com/jdawang/website2"
   repo-actions: source
@@ -36,15 +36,15 @@ website:
         href: blog.xml
   page-footer:
     center: |
-      {{< fa regular copyright >}} 2026 Jacob Dawang
+      {{< fa regular copyright >}} 2027 Jacob Dawang
       {{< fa brands creative-commons >}} {{< fa brands creative-commons-by >}} {{< fa brands creative-commons-sa >}} {{< fa brands creative-commons-nc >}} [(CC BY-NC-SA 4.0)](http://creativecommons.org/licenses/by-nc-sa/4.0/)<br>
       Powered by [Quarto](https://quarto.org/)<br>
 
 format:
   html:
     theme:
-      light: [cosmo, custom_styles.scss]
-      dark: [cosmo, custom_styles_dark.scss]
+      light: [cosmo, custom_styles.scss, custom_listing.scss]
+      dark: [cosmo, custom_styles_dark.scss, custom_listing.scss]
     toc: false
     respect-user-color-scheme: true
 

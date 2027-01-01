@@ -15,8 +15,9 @@ execute:
   warning: false
   cache: true
 
-author:
- - name: Jacob Dawang
+# A plain string, not a list: Quarto appends a list to each post's own author, which
+# would name the author twice in the citation
+author: "Jacob Dawang"
 
 comments: 
   giscus:
