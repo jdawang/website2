@@ -1,21 +1,21 @@
 {
   "posts": {
     "_sequoia/content/blog/2026/q3-building-permits/index.md": {
-      "contentHash": "c61d0075670cacf6ac8bef177ac22e4257ace1db304a3f3e5a2da554f461eabd",
+      "contentHash": "a99a384155e127a4e32c23ddf49c1a4899625ae2c3f937ea9297328fca7efb0e",
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3mxw3yu5xcn2i",
-      "lastPublished": "2026-12-14T03:33:49.133Z",
+      "lastPublished": "2027-01-01T15:05:13.154Z",
       "slug": "blog/2026/q3-building-permits"
     },
     "_sequoia/content/blog/2026/property-tax-uplift/index.md": {
-      "contentHash": "9d8efbf3a7667f2d00315228f86bf707aec728769d16cfb5b43d32c1d37664a6",
+      "contentHash": "a741929a55738ebeb2d28f8cbd4525332bdc6af410afd3359385f369435d849b",
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3mxw3yuxy4325",
-      "lastPublished": "2026-12-14T03:33:49.691Z",
+      "lastPublished": "2027-01-01T15:05:14.029Z",
       "slug": "blog/2026/property-tax-uplift"
     },
     "_sequoia/content/blog/2026/q2-building-permits/index.md": {
-      "contentHash": "0ae0b41ec600e74dce64a70aae877d026e93e261ac3120454d661b6059b5ccc5",
+      "contentHash": "f2d739fe1672ce0d921ac7dad4b794e81de1b6e46729c6818434c1d0189f5b06",
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3mxw3yvmosx25",
-      "lastPublished": "2026-12-14T03:33:50.217Z",
+      "lastPublished": "2027-01-01T15:05:14.745Z",
       "slug": "blog/2026/q2-building-permits"
     },
     "_sequoia/content/blog/2026/alberta-daylight-time/index.md": {
@@ -49,9 +49,9 @@
       "slug": "blog/2026/lot-size"
     },
     "_sequoia/content/blog/2026/zbr-two-year-review/index.md": {
-      "contentHash": "23154b550fd76651e4a59d125b1790ad7f581d35bb88967cbef658e4a87e9946",
+      "contentHash": "183e0ddc604a0b5a68151916ebc46459bf25d66fd3ccef4cb1a3e55cf6afc189",
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3mxw3z23g7725",
-      "lastPublished": "2026-12-14T03:33:53.200Z",
+      "lastPublished": "2027-01-01T15:05:15.573Z",
       "slug": "blog/2026/zbr-two-year-review"
     },
     "_sequoia/content/blog/2025/property-value-preliminary/index.md": {
@@ -197,6 +197,12 @@
       "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3n54kbrj7pq2d",
       "lastPublished": "2026-12-20T21:03:00.855Z",
       "slug": "blog/2026/rs-zone-amendments"
+    },
+    "_sequoia/content/blog/2027/infill-vs-greenfield/index.md": {
+      "contentHash": "4024860bfbd07c688c3ee4e9dcdb875c730c4931b25a804ade272aa5c2ce5113",
+      "atUri": "at://did:plc:fyuwnqbsptbhffcmqv4ugl5b/site.standard.document/3n62hvqogno2i",
+      "lastPublished": "2027-01-01T15:05:18.804Z",
+      "slug": "blog/2027/infill-vs-greenfield"
     }
   },
   "publication": {
